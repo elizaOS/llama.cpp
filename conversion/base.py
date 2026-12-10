@@ -2554,11 +2554,16 @@ class TextModel(ModelBase):
                 elif pooling is not None:
                     raise NotImplementedError(f"unsupported embedding_config.json pooling {pooling!r}")
 
-        # pooling before a classification head (e.g. ModernBertForSequenceClassification)
+        # pooling before a classification head (e.g. ModernBertForSequenceClassification / ModernBertForTokenClassification)
         if (classifier_pooling := self.hparams.get("classifier_pooling")) is not None:
-            if classifier_pooling not in ("cls", "mean"):
+            cls_mode_mapping = {
+                "none": gguf.PoolingType.NONE,
+                "cls": gguf.PoolingType.CLS,
+                "mean": gguf.PoolingType.MEAN,
+            }
+            if classifier_pooling not in cls_mode_mapping:
                 raise NotImplementedError(f"Unsupported classifier_pooling: {classifier_pooling}")
-            self.gguf_writer.add_classifier_pooling_type(mode_mapping[classifier_pooling])
+            self.gguf_writer.add_classifier_pooling_type(cls_mode_mapping[classifier_pooling])
         if (classifier_activation := self.hparams.get("classifier_activation")) is not None:
             if classifier_activation not in ("gelu", "silu", "tanh"):
                 raise NotImplementedError(f"Unsupported classifier_activation: {classifier_activation}")

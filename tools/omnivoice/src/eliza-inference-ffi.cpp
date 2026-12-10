@@ -263,6 +263,20 @@ struct EliInferenceContext {
     std::map<std::string, EliParadeeSlot> paradee_slots;
     std::mutex paradee_mutex;
 #endif
+    /* Dedicated local PII router + token-classification NER slots (ABI v22).
+     * Independent of llm_model / llm_mutex so PII scanning never evicts the
+     * streaming-LLM KV cache. Protected by pii_mutex. */
+    std::mutex pii_mutex;
+    llama_model * pii_router_model = nullptr;
+    llama_context * pii_router_ctx = nullptr;
+    std::string pii_router_path;
+    int32_t pii_router_gpu_layers = -1;
+    int pii_router_n_ctx = 0;
+    llama_model * pii_detector_model = nullptr;
+    llama_context * pii_detector_ctx = nullptr;
+    std::string pii_detector_path;
+    int32_t pii_detector_gpu_layers = -1;
+    int pii_detector_n_ctx = 0;
 };
 
 /* M3 seam accessor (declared in llm-backend.h): hand a backend's open() the
@@ -1851,6 +1865,7 @@ void eliza_inference_destroy(EliInferenceContext * ctx) {
         ctx->paradee_slots.clear();
     }
 #endif
+    eliza_inference_pii_unload(ctx);
     delete ctx;
 }
 
@@ -5147,10 +5162,10 @@ static int eliza_inference_embed_impl(
     if (pooling == ELIZA_POOLING_NONE) {
         eliza_set_error(out_error,
             "[libelizainference] embed: pooling NONE produces no pooled "
-            "vector; pass MEAN (1), CLS (2), or LAST (3)");
+            "vector; pass MEAN (1), CLS (2), LAST (3), or RANK (4)");
         return ELIZA_ERR_INVALID_ARG;
     }
-    if (pooling < ELIZA_POOLING_NONE || pooling > ELIZA_POOLING_LAST) {
+    if (pooling < ELIZA_POOLING_NONE || pooling > ELIZA_POOLING_RANK) {
         eliza_set_error(out_error,
             "[libelizainference] embed: invalid pooling type " +
             std::to_string(pooling));
@@ -5181,8 +5196,15 @@ static int eliza_inference_embed_impl(
     rc = eliza_ensure_embed_ctx_locked(ctx, pooling, out_error);
     if (rc != ELIZA_OK) return rc;
 
-    const int n_embd = llama_model_n_embd(ctx->llm_model);
+    const int n_embd = (pooling == ELIZA_POOLING_RANK)
+                           ? (int) llama_model_n_cls_out(ctx->llm_model)
+                           : llama_model_n_embd(ctx->llm_model);
     *out_dim = n_embd;
+    if (n_embd <= 0) {
+        eliza_set_error(out_error,
+            "[libelizainference] embed: model has zero output dimension for requested pooling");
+        return ELIZA_ERR_BUNDLE_INVALID;
+    }
     if (out_capacity < (size_t) n_embd) {
         eliza_set_error(out_error,
             "[libelizainference] embed: out_capacity " +
@@ -5241,7 +5263,9 @@ static int eliza_inference_embed_impl(
         return ELIZA_ERR_FFI_FAULT;
     }
     std::memcpy(out_embedding, emb, (size_t) n_embd * sizeof(float));
-    eliza_l2_normalize(out_embedding, n_embd);
+    if (pooling != ELIZA_POOLING_RANK) {
+        eliza_l2_normalize(out_embedding, n_embd);
+    }
     return ELIZA_OK;
 }
 
@@ -5947,3 +5971,5 @@ void eliza_inference_free_string(char * str) {
 }
 
 } // extern "C"
+
+#include "eliza-pii-ffi.inc"

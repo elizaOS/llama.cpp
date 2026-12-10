@@ -332,7 +332,7 @@ extern "C" {
  *   v7: real Silero VAD (same symbol surface as v6).
  *   v6: fused wake-word, speaker, diarizer.
  */
-#define ELIZA_INFERENCE_ABI_VERSION 21
+#define ELIZA_INFERENCE_ABI_VERSION 22
 
 /* Returns a static, NUL-terminated string of the form "21" matching
  * ELIZA_INFERENCE_ABI_VERSION at the time the library was built. The
@@ -1459,11 +1459,13 @@ void eliza_inference_llm_stream_close(EliLlmStream * stream);
  *   0 = NONE (no pooling — invalid for `_embed`, which needs a pooled vector)
  *   1 = MEAN (the gte-small / BERT bi-encoder default)
  *   2 = CLS
- *   3 = LAST (the `--pooling last` decoder-as-embedder convention) */
+ *   3 = LAST (the `--pooling last` decoder-as-embedder convention)
+ *   4 = RANK (sequence classification / reranker head; returns raw n_cls_out logits, ABI v22) */
 #define ELIZA_POOLING_NONE 0
 #define ELIZA_POOLING_MEAN 1
 #define ELIZA_POOLING_CLS  2
 #define ELIZA_POOLING_LAST 3
+#define ELIZA_POOLING_RANK 4
 
 /* Capability probe: 1 when this build wires the real embedding path (always
  * 1 for a v9 build with the text model loadable). A v8 library does not
@@ -1674,6 +1676,152 @@ int eliza_inference_detokenize(
     char * out_text,
     size_t max_text_bytes,
     char ** out_error);
+
+/* ---- Local PII routing & token-classification NER (ABI v22) -------- *
+ *
+ * Dedicated lightweight encoder slots inside EliInferenceContext protected
+ * by `pii_mutex` so PII scanning runs independently of the streaming-LLM
+ * text model and never evicts chat KV cache:
+ *   - Router slot:   BertForSequenceClassification (LLAMA_POOLING_TYPE_RANK)
+ *                    e.g. `pinialt/bert-tiny-pii-router` (multi-label sigmoid)
+ *   - Detector slot: ModernBertForTokenClassification (LLAMA_POOLING_TYPE_NONE
+ *                    with native per-token classification head -> [L, n_cls_out])
+ *                    e.g. `Wismut/nym-pii-multilingual-small` (81 BIO labels)
+ */
+
+#define ELIZA_CLASSIFY_ACT_NONE    0 /* raw logits */
+#define ELIZA_CLASSIFY_ACT_SIGMOID 1 /* independent multi-label sigmoid */
+#define ELIZA_CLASSIFY_ACT_SOFTMAX 2 /* multi-class softmax */
+
+typedef struct eliza_pii_detect_config_t {
+    float   threshold;       /* <= 0 defaults to 0.5f */
+    int32_t recall_first;    /* 0 = argmax softmax, 1 = total entity mass 1 - P(O) */
+    int32_t window_tokens;   /* <= 0 defaults to 480 (content tokens per window) */
+    int32_t window_overlap;  /* < 0 defaults to 64 */
+    int32_t merge_fragments; /* 1 = stitch contiguous same-type spans (default), 0 = raw BIO */
+    int32_t clean_spans;     /* 1 = trim whitespace/edge punct + expand secrets + postcode guard, 0 = raw */
+} eliza_pii_detect_config_t;
+
+typedef struct eliza_pii_span_t {
+    size_t  start_byte; /* inclusive UTF-8 byte offset in input text */
+    size_t  end_byte;   /* exclusive UTF-8 byte offset in input text */
+    float   score;      /* mean token probability across the span */
+    int32_t label_id;   /* B- or primary class id */
+    char *  label;      /* owned base entity label (e.g. "GIVEN_NAME", "EMAIL") */
+    char *  text;       /* owned UTF-8 slice text[start_byte..end_byte] */
+} eliza_pii_span_t;
+
+typedef struct eliza_pii_scan_config_t {
+    float                     route_threshold;      /* <= 0 disables routing gate (always detect) */
+    int32_t                   route_window_tokens;  /* <= 0 defaults to 128 */
+    int32_t                   route_window_overlap; /* < 0 defaults to 32 */
+    int32_t                   bypass_non_latin;     /* 1 = bypass English-only router on non-Latin text */
+    int32_t                   force_detect;         /* 1 = always invoke detector even if router loaded */
+    eliza_pii_detect_config_t detect;
+} eliza_pii_scan_config_t;
+
+typedef struct eliza_pii_scan_result_t {
+    int32_t            routed_to_detector; /* 1 if NER detector ran, 0 if skipped by router */
+    int32_t            bypassed_non_latin; /* 1 if non-Latin script bypassed router */
+    float *            route_scores;       /* owned [n_route_scores] sigmoid probs, or NULL */
+    size_t             n_route_scores;
+    eliza_pii_span_t * spans;              /* owned [n_spans] detected PII spans */
+    size_t             n_spans;
+} eliza_pii_scan_result_t;
+
+/* Capability probe: 1 when this build includes ABI v22 PII classification/NER. */
+int eliza_inference_pii_supported(void);
+
+/* Load (or idempotently reuse) dedicated PII router and/or NER detector GGUFs.
+ * Either path may be NULL/empty to skip loading that slot. `n_gpu_layers`:
+ * -1 = default (all GPU layers / 99), 0 = CPU only, >0 = explicit offload. */
+int eliza_inference_pii_load(
+    EliInferenceContext * ctx,
+    const char * router_gguf_path,
+    const char * detector_gguf_path,
+    int32_t n_gpu_layers,
+    char ** out_error);
+
+/* Unload both dedicated PII models & contexts (safe on NULL; does not touch chat LLM). */
+void eliza_inference_pii_unload(EliInferenceContext * ctx);
+
+/* Sequence classification over `pii_router_model` (if loaded) or resident `llm_model`.
+ * Uses LLAMA_POOLING_TYPE_RANK and applies `activation` (ELIZA_CLASSIFY_ACT_*). */
+int eliza_inference_classify(
+    EliInferenceContext * ctx,
+    const char * text,
+    size_t text_len,
+    int activation,
+    float * out_scores,
+    size_t out_capacity,
+    int * out_n_classes,
+    char ** out_error);
+
+/* Windowed sequence classification on the dedicated PII router model.
+ * Max-pools per-class scores across overlapping windows of `window_tokens`
+ * (<=0 defaults to 128) with `window_overlap` (<0 defaults to 32).
+ * `apply_sigmoid`: 1 = independent sigmoid probs, 0 = raw max-pooled logits. */
+int eliza_inference_pii_route(
+    EliInferenceContext * ctx,
+    const char * text,
+    size_t text_len,
+    int32_t window_tokens,
+    int32_t window_overlap,
+    int apply_sigmoid,
+    float * out_scores,
+    size_t out_capacity,
+    int * out_n_classes,
+    char ** out_error);
+
+/* Exact token-ID sequence classification on the dedicated PII router model
+ * (accepts pre-tokenized IDs including [CLS]/[SEP] for numerical parity tests). */
+int eliza_inference_pii_route_ids(
+    EliInferenceContext * ctx,
+    const int32_t * token_ids,
+    size_t n_tokens,
+    int apply_sigmoid,
+    float * out_scores,
+    size_t out_capacity,
+    int * out_n_classes,
+    char ** out_error);
+
+/* Exact token-ID per-token logits from the dedicated PII detector model.
+ * Writes `n_tokens * n_classes` row-major fp32 logits into `out_logits`. */
+int eliza_inference_pii_detect_logits(
+    EliInferenceContext * ctx,
+    const int32_t * token_ids,
+    size_t n_tokens,
+    float * out_logits,
+    size_t out_capacity,
+    int * out_n_classes,
+    char ** out_error);
+
+/* Windowed token-classification PII detection with exact UTF-8 byte offsets,
+ * BIO span decoding, fragment merging, and optional span cleanup.
+ * Free `*out_spans` with `eliza_inference_pii_free_spans`. */
+int eliza_inference_pii_detect(
+    EliInferenceContext * ctx,
+    const char * text,
+    size_t text_len,
+    const eliza_pii_detect_config_t * config,
+    eliza_pii_span_t ** out_spans,
+    size_t * out_n_spans,
+    char ** out_error);
+
+void eliza_inference_pii_free_spans(eliza_pii_span_t * spans, size_t n_spans);
+
+/* Combined PII scan: optional router + non-Latin script bypass + NER detector
+ * in one call using dedicated PII slots (chat LLM KV cache untouched).
+ * Free contents with `eliza_inference_pii_free_scan_result`. */
+int eliza_inference_pii_scan(
+    EliInferenceContext * ctx,
+    const char * text,
+    size_t text_len,
+    const eliza_pii_scan_config_t * config,
+    eliza_pii_scan_result_t * out_result,
+    char ** out_error);
+
+void eliza_inference_pii_free_scan_result(eliza_pii_scan_result_t * result);
 
 /* ---- Memory ownership helpers -------------------------------------- */
 
