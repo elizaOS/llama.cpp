@@ -680,6 +680,13 @@ class ModernBertModel(BertModel):
                 if toktypes[i] == gguf.TokenType.USER_DEFINED and token and not token.strip(" "):
                     tokens[i] = space * len(token)
                     toktypes[i] = gguf.TokenType.NORMAL
+                elif (
+                    len(token) == 6
+                    and token.startswith("<0x")
+                    and token.endswith(">")
+                    and all(c in "0123456789ABCDEFabcdef" for c in token[3:5])
+                ):
+                    toktypes[i] = gguf.TokenType.BYTE
         return tokens, toktypes, tokpre
 
     def set_gguf_parameters(self):

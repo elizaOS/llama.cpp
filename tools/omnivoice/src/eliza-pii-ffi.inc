@@ -343,6 +343,28 @@ static bool eliza_pii_tokenize_with_offsets(
 
         const char * p = piece_buf.data();
         size_t len = (size_t) plen;
+        char decoded_byte = 0;
+
+        /* Handle <0xHH> byte-fallback tokens (e.g. mmBERT / Gemma-2 pruned vocabs
+         * where byte-fallback tokens may be stored as NORMAL rather than BYTE and
+         * return literal "<0xF0>" from llama_token_to_piece). Prefer literal match
+         * if the input text itself contains "<0xHH>" at cursor; otherwise match the
+         * single decoded byte against text[cursor]. */
+        if (len == 6 && p[0] == '<' && p[1] == '0' && p[2] == 'x' && p[5] == '>' &&
+            std::isxdigit((unsigned char) p[3]) && std::isxdigit((unsigned char) p[4])) {
+            const bool literal_match =
+                (cursor + 6 <= text_len && std::memcmp(text + cursor, p, 6) == 0);
+            if (!literal_match) {
+                auto hex_val = [](char c) -> int {
+                    if (c >= '0' && c <= '9') return c - '0';
+                    if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+                    return 10 + (c - 'A');
+                };
+                decoded_byte = (char) ((hex_val(p[3]) << 4) | hex_val(p[4]));
+                p = &decoded_byte;
+                len = 1;
+            }
+        }
 
         /* Metaspace prepend_scheme=always (and mmbert line splitting in llama-vocab)
          * prepends a synthetic leading space at the start of the input and after
@@ -373,9 +395,10 @@ static bool eliza_pii_tokenize_with_offsets(
             out.push_back({tok, cursor, cursor + len, false});
             cursor += len;
         } else {
-            /* Fallback: small forward scan in case of normalized whitespace */
+            /* Bounded forward scan ONLY across ignorable whitespace/control gaps
+             * (never jump across unrelated content tokens). */
             size_t found = std::string::npos;
-            const size_t max_scan = std::min<size_t>(text_len, cursor + 32);
+            const size_t max_scan = std::min<size_t>(text_len, cursor + 8);
             for (size_t s = cursor; s + len <= max_scan; ++s) {
                 if (std::memcmp(text + s, p, len) == 0) {
                     found = s;
@@ -385,10 +408,15 @@ static bool eliza_pii_tokenize_with_offsets(
             if (found != std::string::npos) {
                 out.push_back({tok, found, found + len, false});
                 cursor = found + len;
+            } else if ((llama_vocab_get_attr(vocab, tok) & LLAMA_TOKEN_ATTR_UNKNOWN) != 0 && cursor < text_len) {
+                /* Unknown token consumes one UTF-8 codepoint at cursor */
+                size_t next_pos = cursor;
+                eliza_utf8_next(text, text_len, next_pos);
+                out.push_back({tok, cursor, next_pos, false});
+                cursor = next_pos;
             } else {
-                const size_t end = std::min<size_t>(text_len, cursor + len);
-                out.push_back({tok, cursor, end, false});
-                cursor = end;
+                /* Do not corrupt cursor for downstream tokens on unmatched piece */
+                out.push_back({tok, cursor, cursor, false});
             }
         }
     }
@@ -481,6 +509,7 @@ static void eliza_pii_expand_secret_token(const char * text, size_t text_len, si
     };
     while (start > 0 && is_secret_ch((unsigned char) text[start - 1])) --start;
     while (end < text_len && is_secret_ch((unsigned char) text[end])) ++end;
+    while (end > start && text[end - 1] == '.') --end;
 }
 
 static std::vector<EliDecodedSpan> eliza_pii_decode_bio_window(

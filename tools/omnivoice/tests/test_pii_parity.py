@@ -211,6 +211,30 @@ def main() -> None:
             }
         print("Scan smoke test:", json.dumps(results["scan_smoke"], indent=2))
 
+        # Regression test: 4-byte emoji, ZWJ emoji, combining marks, literal <0xF0>, JSON escapes, empty
+        base = "Contact Dr. Priya Okafor (SSN 123-45-6789, email priya.okafor@acme.org) or 佐藤花子 in 東京; API key sk-live-998877665544."
+        for prefix in ("", "🚀 ", "🚀🔥👨\u200d👩\u200d👧\u200d👦 ", "Cafe\u0301 <0xF0> "):
+            t = prefix + base
+            b_utf8 = t.encode("utf-8")
+            p_bytes = len(prefix.encode("utf-8"))
+            spans = bridge.detect(t, threshold=0.35, recall_first=True)
+            for sp in spans:
+                assert b_utf8[sp.start_byte:sp.end_byte].decode("utf-8") == sp.text
+                assert t[sp.start_char:sp.end_char] == sp.text
+            found = {(sp.label, sp.text, sp.start_byte - p_bytes, sp.end_byte - p_bytes) for sp in spans}
+            for req in [
+                ("GIVEN_NAME", "Priya", 12, 17),
+                ("SURNAME", "Okafor", 18, 24),
+                ("SSN", "123-45-6789", 30, 41),
+                ("EMAIL", "priya.okafor@acme.org", 49, 70),
+                ("CITY", "東京", 91, 97),
+                ("API_KEY", "sk-live-998877665544", 107, 127),
+            ]:
+                assert req in found, f"Missing expected span {req} for prefix={prefix!r}; got {sorted(found)}"
+        assert bridge.detect("", threshold=0.35, recall_first=True) == []
+        assert bridge.detect("🚀🔥🎉", threshold=0.35, recall_first=True) == []
+        print("Emoji / ZWJ / combining / literal-<0xF0> UTF-8 byte-offset regression tests PASSED!")
+
     bridge.unload()
     bridge.close()
 
