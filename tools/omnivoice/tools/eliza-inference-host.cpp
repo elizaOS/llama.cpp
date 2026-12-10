@@ -32,6 +32,7 @@
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
+#include <unordered_map>
 #include <vector>
 
 #ifdef __APPLE__
@@ -101,9 +102,42 @@ static bool is_valid_abs_gguf_path(const std::string & p, const std::string & al
     return true;
 }
 
+struct ShaCacheEntry {
+    int64_t size = 0;
+    int64_t mtime_sec = 0;
+    int64_t mtime_nsec = 0;
+    std::string sha256;
+};
+
+static std::unordered_map<std::string, ShaCacheEntry> g_sha_cache;
+
 static bool verify_sha256_if_set(const std::string & path, const std::string & expected_hex, std::string & err) {
     if (expected_hex.empty()) return true;
 #ifdef __APPLE__
+    struct stat st = {};
+    if (::stat(path.c_str(), &st) != 0) {
+        err = "failed to stat file for sha256 verification: " + path;
+        return false;
+    }
+    std::string want = expected_hex;
+    for (char & c : want) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+
+    const int64_t fsize = static_cast<int64_t>(st.st_size);
+    const int64_t msec  = static_cast<int64_t>(st.st_mtimespec.tv_sec);
+    const int64_t mnsec = static_cast<int64_t>(st.st_mtimespec.tv_nsec);
+
+    auto it = g_sha_cache.find(path);
+    if (it != g_sha_cache.end() &&
+        it->second.size == fsize &&
+        it->second.mtime_sec == msec &&
+        it->second.mtime_nsec == mnsec) {
+        if (it->second.sha256 != want) {
+            err = "sha256 mismatch for " + path + ": got " + it->second.sha256 + ", expected " + want;
+            return false;
+        }
+        return true;
+    }
+
     std::ifstream f(path, std::ios::binary);
     if (!f.good()) {
         err = "failed to open file for sha256 verification: " + path;
@@ -125,8 +159,7 @@ static bool verify_sha256_if_set(const std::string & path, const std::string & e
         oss << std::setw(2) << static_cast<int>(digest[i]);
     }
     const std::string actual = oss.str();
-    std::string want = expected_hex;
-    for (char & c : want) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    g_sha_cache[path] = ShaCacheEntry{fsize, msec, mnsec, actual};
     if (actual != want) {
         err = "sha256 mismatch for " + path + ": got " + actual + ", expected " + want;
         return false;

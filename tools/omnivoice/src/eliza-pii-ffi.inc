@@ -148,12 +148,16 @@ static int eliza_pii_load_slot_locked(
     if (n_ctx_train > 0 && n_ctx > n_ctx_train) n_ctx = n_ctx_train;
     if (n_ctx < 64) n_ctx = 64;
 
+    const int hw_threads = (int) std::max<unsigned int>(1u, std::thread::hardware_concurrency());
+    const int pii_default_threads = std::min(4, hw_threads);
+    const int pii_threads = std::max(1, eliza_int_env_or_default("ELIZA_PII_THREADS", pii_default_threads));
+
     llama_context_params cparams = llama_context_default_params();
     cparams.n_ctx = (uint32_t) n_ctx;
     cparams.n_batch = (uint32_t) n_ctx;
     cparams.n_ubatch = (uint32_t) n_ctx;
-    cparams.n_threads = eliza_thread_count(false);
-    cparams.n_threads_batch = eliza_thread_count(true);
+    cparams.n_threads = pii_threads;
+    cparams.n_threads_batch = pii_threads;
     cparams.embeddings = true;
     cparams.pooling_type = pooling_type;
 
