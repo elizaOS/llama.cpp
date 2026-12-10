@@ -16,9 +16,15 @@
 
 #include "eliza-inference-ffi.h"
 
+extern "C" {
+#include "sha256.h"
+}
+
 #include <nlohmann/json.hpp>
 
 #include <arpa/inet.h>
+#include <cctype>
+#include <cerrno>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
@@ -30,20 +36,18 @@
 #include <string>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <sys/un.h>
 #include <unistd.h>
 #include <unordered_map>
 #include <vector>
-
-#ifdef __APPLE__
-#include <CommonCrypto/CommonDigest.h>
-#endif
 
 namespace {
 
 using json = nlohmann::json;
 
 static constexpr uint32_t MAX_FRAME_BYTES = 1048576u; /* 1 MiB */
+static constexpr int CLIENT_IO_TIMEOUT_SEC = 5;
 
 static volatile std::sig_atomic_t g_stop = 0;
 
@@ -56,7 +60,11 @@ static bool read_exact(int fd, void * buf, size_t n) {
     size_t got = 0;
     while (got < n) {
         ssize_t r = ::read(fd, p + got, n - got);
-        if (r <= 0) return false;
+        if (r < 0) {
+            if (errno == EINTR && !g_stop) continue;
+            return false;
+        }
+        if (r == 0) return false;
         got += static_cast<size_t>(r);
     }
     return true;
@@ -67,109 +75,154 @@ static bool write_exact(int fd, const void * buf, size_t n) {
     size_t sent = 0;
     while (sent < n) {
         ssize_t w = ::write(fd, p + sent, n - sent);
-        if (w <= 0) return false;
+        if (w < 0) {
+            if (errno == EINTR && !g_stop) continue;
+            return false;
+        }
+        if (w == 0) return false;
         sent += static_cast<size_t>(w);
     }
     return true;
 }
 
 static bool send_frame(int fd, const json & obj) {
-    const std::string body = obj.dump();
-    if (body.size() > MAX_FRAME_BYTES) {
+    try {
+        const std::string body = obj.dump(-1, ' ', false, json::error_handler_t::replace);
+        if (body.size() > MAX_FRAME_BYTES) {
+            return false;
+        }
+        const uint32_t len_be = htonl(static_cast<uint32_t>(body.size()));
+        return write_exact(fd, &len_be, 4) && write_exact(fd, body.data(), body.size());
+    } catch (...) {
         return false;
     }
-    const uint32_t len_be = htonl(static_cast<uint32_t>(body.size()));
-    return write_exact(fd, &len_be, 4) && write_exact(fd, body.data(), body.size());
 }
 
 static json make_err(const char * code, const std::string & msg) {
     return json{{"ok", false}, {"code", code}, {"error", msg}};
 }
 
-static bool is_valid_abs_gguf_path(const std::string & p, const std::string & allowed_dir) {
+/* Validate absolute model file path, reject NUL bytes / ".." segments / symlink
+ * escapes outside `allowed_dir` (with strict path-separator boundary check),
+ * and write the resolved canonical path to `out_canon`. */
+static bool resolve_valid_model_path(
+    const std::string & p,
+    const std::string & allowed_dir,
+    std::string & out_canon) {
+    out_canon.clear();
     if (p.empty() || p[0] != '/') return false;
+    if (p.find('\0') != std::string::npos) return false;
     if (p.find("..") != std::string::npos) return false;
+
     std::error_code ec;
     const auto canon = std::filesystem::weakly_canonical(p, ec);
     if (ec || !std::filesystem::is_regular_file(canon, ec)) return false;
+
+    const std::string cs = canon.string();
     if (!allowed_dir.empty()) {
         const auto root = std::filesystem::weakly_canonical(allowed_dir, ec);
         if (ec) return false;
-        const std::string cs = canon.string();
         const std::string rs = root.string();
-        if (cs.rfind(rs, 0) != 0) return false;
+        if (rs != "/") {
+            if (cs.size() <= rs.size() || cs.rfind(rs, 0) != 0 || cs[rs.size()] != '/') {
+                return false;
+            }
+        }
     }
+    out_canon = cs;
     return true;
 }
 
 struct ShaCacheEntry {
+    uint64_t dev = 0;
+    uint64_t ino = 0;
     int64_t size = 0;
     int64_t mtime_sec = 0;
     int64_t mtime_nsec = 0;
+    int64_t ctime_sec = 0;
+    int64_t ctime_nsec = 0;
     std::string sha256;
 };
 
 static std::unordered_map<std::string, ShaCacheEntry> g_sha_cache;
 
-static bool verify_sha256_if_set(const std::string & path, const std::string & expected_hex, std::string & err) {
+static bool verify_sha256_if_set(const std::string & canon_path, const std::string & expected_hex, std::string & err) {
     if (expected_hex.empty()) return true;
-#ifdef __APPLE__
+
     struct stat st = {};
-    if (::stat(path.c_str(), &st) != 0) {
-        err = "failed to stat file for sha256 verification: " + path;
+    if (::stat(canon_path.c_str(), &st) != 0) {
+        err = "failed to stat file for sha256 verification: " + canon_path;
         return false;
     }
+
     std::string want = expected_hex;
     for (char & c : want) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
 
+    const uint64_t fdev = static_cast<uint64_t>(st.st_dev);
+    const uint64_t fino = static_cast<uint64_t>(st.st_ino);
     const int64_t fsize = static_cast<int64_t>(st.st_size);
+#ifdef __APPLE__
     const int64_t msec  = static_cast<int64_t>(st.st_mtimespec.tv_sec);
     const int64_t mnsec = static_cast<int64_t>(st.st_mtimespec.tv_nsec);
+    const int64_t csec  = static_cast<int64_t>(st.st_ctimespec.tv_sec);
+    const int64_t cnsec = static_cast<int64_t>(st.st_ctimespec.tv_nsec);
+#else
+    const int64_t msec  = static_cast<int64_t>(st.st_mtim.tv_sec);
+    const int64_t mnsec = static_cast<int64_t>(st.st_mtim.tv_nsec);
+    const int64_t csec  = static_cast<int64_t>(st.st_ctim.tv_sec);
+    const int64_t cnsec = static_cast<int64_t>(st.st_ctim.tv_nsec);
+#endif
 
-    auto it = g_sha_cache.find(path);
+    auto it = g_sha_cache.find(canon_path);
     if (it != g_sha_cache.end() &&
+        it->second.dev == fdev &&
+        it->second.ino == fino &&
         it->second.size == fsize &&
         it->second.mtime_sec == msec &&
-        it->second.mtime_nsec == mnsec) {
+        it->second.mtime_nsec == mnsec &&
+        it->second.ctime_sec == csec &&
+        it->second.ctime_nsec == cnsec) {
         if (it->second.sha256 != want) {
-            err = "sha256 mismatch for " + path + ": got " + it->second.sha256 + ", expected " + want;
+            err = "sha256 mismatch for " + canon_path + ": got " + it->second.sha256 + ", expected " + want;
             return false;
         }
         return true;
     }
 
-    std::ifstream f(path, std::ios::binary);
+    std::ifstream f(canon_path, std::ios::binary);
     if (!f.good()) {
-        err = "failed to open file for sha256 verification: " + path;
+        err = "failed to open file for sha256 verification: " + canon_path;
         return false;
     }
-    CC_SHA256_CTX ctx;
-    CC_SHA256_Init(&ctx);
-    std::vector<char> buf(65536);
+    sha256_t sha;
+    sha256_init(&sha);
+    std::vector<unsigned char> buf(65536);
     while (f.good()) {
-        f.read(buf.data(), static_cast<std::streamsize>(buf.size()));
-        std::streamsize n = f.gcount();
-        if (n > 0) CC_SHA256_Update(&ctx, buf.data(), static_cast<CC_LONG>(n));
+        f.read(reinterpret_cast<char *>(buf.data()), static_cast<std::streamsize>(buf.size()));
+        const std::streamsize n = f.gcount();
+        if (n > 0) {
+            sha256_update(&sha, buf.data(), static_cast<size_t>(n));
+        }
     }
-    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
-    CC_SHA256_Final(digest, &ctx);
+    if (f.bad()) {
+        err = "I/O error reading file for sha256 verification: " + canon_path;
+        return false;
+    }
+
+    unsigned char digest[SHA256_DIGEST_SIZE];
+    sha256_final(&sha, digest);
     std::ostringstream oss;
     oss << std::hex << std::setfill('0');
-    for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; ++i) {
+    for (int i = 0; i < SHA256_DIGEST_SIZE; ++i) {
         oss << std::setw(2) << static_cast<int>(digest[i]);
     }
     const std::string actual = oss.str();
-    g_sha_cache[path] = ShaCacheEntry{fsize, msec, mnsec, actual};
+    g_sha_cache[canon_path] = ShaCacheEntry{fdev, fino, fsize, msec, mnsec, csec, cnsec, actual};
     if (actual != want) {
-        err = "sha256 mismatch for " + path + ": got " + actual + ", expected " + want;
+        err = "sha256 mismatch for " + canon_path + ": got " + actual + ", expected " + want;
         return false;
     }
     return true;
-#else
-    (void) path;
-    (void) err;
-    return true;
-#endif
 }
 
 static json handle_request(
@@ -190,26 +243,28 @@ static json handle_request(
     const std::string router_file = req.value("routerFile", std::string());
     const std::string router_sha256 = req.value("routerSha256", std::string());
 
-    if (!is_valid_abs_gguf_path(file, allowed_dir)) {
+    std::string canon_file;
+    if (!resolve_valid_model_path(file, allowed_dir, canon_file)) {
         return make_err("PATH_REFUSED", "invalid or missing detector model path: " + file);
     }
-    if (!router_file.empty() && !is_valid_abs_gguf_path(router_file, allowed_dir)) {
+    std::string canon_router_file;
+    if (!router_file.empty() && !resolve_valid_model_path(router_file, allowed_dir, canon_router_file)) {
         return make_err("PATH_REFUSED", "invalid router model path: " + router_file);
     }
 
     std::string sha_err;
-    if (!verify_sha256_if_set(file, sha256, sha_err)) {
+    if (!verify_sha256_if_set(canon_file, sha256, sha_err)) {
         return make_err("FAILED", sha_err);
     }
-    if (!router_file.empty() && !verify_sha256_if_set(router_file, router_sha256, sha_err)) {
+    if (!canon_router_file.empty() && !verify_sha256_if_set(canon_router_file, router_sha256, sha_err)) {
         return make_err("FAILED", sha_err);
     }
 
     char * ffi_err = nullptr;
     int rc = eliza_inference_pii_load(
         ctx,
-        router_file.empty() ? nullptr : router_file.c_str(),
-        file.c_str(),
+        canon_router_file.empty() ? nullptr : canon_router_file.c_str(),
+        canon_file.c_str(),
         n_gpu_layers,
         &ffi_err);
     if (rc != ELIZA_OK) {
@@ -229,7 +284,7 @@ static json handle_request(
     const std::string text = req["text"].get<std::string>();
     const float ner_threshold = req.value("nerThreshold", 0.35f);
     const std::string mode = req.value("mode", std::string("recall_first"));
-    const bool has_router = !router_file.empty();
+    const bool has_router = !canon_router_file.empty();
     const float route_threshold = has_router ? req.value("routeThreshold", 0.35f) : 0.0f;
 
     eliza_pii_scan_config_t cfg = {};
@@ -345,13 +400,22 @@ int main(int argc, char ** argv) {
     }
     std::strncpy(addr.sun_path, socket_path.c_str(), sizeof(addr.sun_path) - 1);
 
-    if (::bind(srv, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) != 0) {
+    const mode_t old_mask = ::umask(0077);
+    const int bind_rc = ::bind(srv, reinterpret_cast<sockaddr *>(&addr), sizeof(addr));
+    ::umask(old_mask);
+    if (bind_rc != 0) {
         std::perror("bind");
         ::close(srv);
         eliza_inference_destroy(ctx);
         return 1;
     }
-    ::chmod(socket_path.c_str(), 0600);
+    if (::chmod(socket_path.c_str(), 0600) != 0) {
+        std::perror("chmod");
+        ::close(srv);
+        ::unlink(socket_path.c_str());
+        eliza_inference_destroy(ctx);
+        return 1;
+    }
     if (::listen(srv, 16) != 0) {
         std::perror("listen");
         ::close(srv);
@@ -366,6 +430,12 @@ int main(int argc, char ** argv) {
     while (!g_stop) {
         int cli = ::accept(srv, nullptr, nullptr);
         if (cli < 0) continue;
+
+        struct timeval tv = {};
+        tv.tv_sec = CLIENT_IO_TIMEOUT_SEC;
+        tv.tv_usec = 0;
+        ::setsockopt(cli, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        ::setsockopt(cli, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 
         uint32_t len_be = 0;
         if (read_exact(cli, &len_be, 4)) {

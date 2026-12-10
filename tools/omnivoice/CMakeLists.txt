@@ -614,11 +614,15 @@ target_link_libraries(omnivoice-codec PRIVATE omnivoice_lib)
 # eliza-inference-host : desktop Unix domain socket daemon over libelizainference
 # speaking the 4-byte int32BE JSON frame wire contract (packages/os/src/inference/socket.vibe).
 if(TARGET elizainference AND NOT WIN32)
-    add_executable(eliza-inference-host tools/eliza-inference-host.cpp)
+    add_executable(eliza-inference-host
+        tools/eliza-inference-host.cpp
+        ${CMAKE_SOURCE_DIR}/vendor/hash/sha256/sha256.c)
     target_compile_features(eliza-inference-host PRIVATE cxx_std_17)
     target_include_directories(eliza-inference-host PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/include
-        ${CMAKE_SOURCE_DIR}/vendor)
+        ${CMAKE_SOURCE_DIR}/vendor
+        ${CMAKE_SOURCE_DIR}/vendor/hash
+        ${CMAKE_SOURCE_DIR}/vendor/hash/sha256)
     target_link_libraries(eliza-inference-host PRIVATE elizainference)
     set_target_properties(eliza-inference-host PROPERTIES
         BUILD_RPATH "@executable_path")

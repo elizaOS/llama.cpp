@@ -242,7 +242,7 @@ static int eliza_pii_eval_token_cls_ids_locked(
         eliza_set_error(out_error, "[libelizainference] pii_detect: empty token sequence");
         return ELIZA_ERR_INVALID_ARG;
     }
-    if ((int) n_tokens > n_ctx) {
+    if (n_ctx <= 0 || n_tokens > (size_t) n_ctx) {
         eliza_set_error(out_error,
             "[libelizainference] pii_detect: n_tokens " + std::to_string(n_tokens) +
             " exceeds context " + std::to_string(n_ctx));
@@ -311,8 +311,16 @@ static bool eliza_pii_tokenize_with_offsets(
     char ** out_error) {
     out.clear();
     if (text_len == 0) return true;
+    if (text_len > (size_t) INT32_MAX) {
+        eliza_set_error(out_error, "[libelizainference] pii_detect: text_len exceeds INT32_MAX");
+        return false;
+    }
 
     int32_t need = llama_tokenize(vocab, text, (int32_t) text_len, nullptr, 0, false, false);
+    if (need == INT32_MIN) {
+        eliza_set_error(out_error, "[libelizainference] pii_detect: tokenized sequence too large");
+        return false;
+    }
     int32_t cap = need < 0 ? -need : need;
     if (cap == 0) return true;
 
@@ -395,14 +403,16 @@ static bool eliza_pii_tokenize_with_offsets(
             out.push_back({tok, cursor, cursor + len, false});
             cursor += len;
         } else {
-            /* Bounded forward scan ONLY across ignorable whitespace/control gaps
-             * (never jump across unrelated content tokens). */
+            /* Bounded forward scan ONLY across small ignorable/malformed gaps
+             * (up to 8 bytes from cursor, independent of token length). */
             size_t found = std::string::npos;
-            const size_t max_scan = std::min<size_t>(text_len, cursor + 8);
-            for (size_t s = cursor; s + len <= max_scan; ++s) {
-                if (std::memcmp(text + s, p, len) == 0) {
-                    found = s;
-                    break;
+            if (len <= text_len && cursor <= text_len - len) {
+                const size_t max_start = std::min<size_t>(text_len - len, cursor + 8);
+                for (size_t s = cursor; s <= max_start; ++s) {
+                    if (std::memcmp(text + s, p, len) == 0) {
+                        found = s;
+                        break;
+                    }
                 }
             }
             if (found != std::string::npos) {
@@ -676,7 +686,15 @@ static int eliza_pii_route_text_locked(
     const int32_t step = std::max<int32_t>(1, content_win - overlap);
 
     /* Tokenize without special tokens so we can wrap each window cleanly with [CLS] ... [SEP] */
+    if (text_len > (size_t) INT32_MAX) {
+        eliza_set_error(out_error, "[libelizainference] pii_route: text_len exceeds INT32_MAX");
+        return ELIZA_ERR_INVALID_ARG;
+    }
     int32_t need = llama_tokenize(vocab, text, (int32_t) text_len, nullptr, 0, false, false);
+    if (need == INT32_MIN) {
+        eliza_set_error(out_error, "[libelizainference] pii_route: tokenized sequence too large");
+        return ELIZA_ERR_INVALID_ARG;
+    }
     int32_t cap = need < 0 ? -need : need;
     std::vector<llama_token> content((size_t) cap);
     if (cap > 0) {
@@ -1112,6 +1130,8 @@ int eliza_inference_pii_detect(
         eliza_set_error(out_error, "[libelizainference] pii_detect: invalid arguments");
         return ELIZA_ERR_INVALID_ARG;
     }
+    *out_spans = nullptr;
+    *out_n_spans = 0;
     eliza_pii_detect_config_t cfg = { 0.5f, 0, 480, 64, 1, 1 };
     if (config) cfg = *config;
 
