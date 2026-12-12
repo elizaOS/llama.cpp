@@ -8,6 +8,8 @@
  *   - Ops:
  *     * "warmPii": { op, file, sha256?, routerFile?, routerSha256? }
  *       -> { ok: true }
+ *     * "unloadPii": { op }
+ *       -> { ok: true }
  *     * "scanPii": { op, file, sha256?, routerFile?, routerSha256?, text,
  *                    routeThreshold?, nerThreshold?, mode?: "recall_first"|"argmax" }
  *       -> { ok: true, routed: bool, routeScores?: [f32...],
@@ -234,6 +236,10 @@ static json handle_request(
         return make_err("OP_REFUSED", "missing string field 'op'");
     }
     const std::string op = req["op"].get<std::string>();
+    if (op == "unloadPii") {
+        eliza_inference_pii_unload(ctx);
+        return json{{"ok", true}};
+    }
     if (op != "warmPii" && op != "scanPii") {
         return make_err("OP_REFUSED", "unsupported op: " + op);
     }
