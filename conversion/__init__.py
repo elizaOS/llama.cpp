@@ -219,6 +219,7 @@ TEXT_MODEL_MAP: dict[str, str] = {
     "ModernBertDecisionModel": "bert",
     "ModernBertForMaskedLM": "bert",
     "ModernBertForSequenceClassification": "bert",
+    "ModernBertForTokenClassification": "bert",
     "ModernBertModel": "bert",
     "NanbeigeForCausalLM": "nanbeige",
     "NemotronForCausalLM": "nemotron",

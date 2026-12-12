@@ -45,6 +45,9 @@ void llama_model_modern_bert::load_arch_hparams(llama_model_loader & ml) {
         }
         // the output is one score per question type
         hparams.n_embd_out_impl = N_DECISION_TYPES;
+    } else if (hparams.pooling_type_cls == LLAMA_POOLING_TYPE_NONE && hparams.n_cls_out > 0) {
+        // ModernBertForTokenClassification: per-token logits [n_cls_out, n_tokens]
+        hparams.n_embd_out_impl = hparams.n_cls_out;
     }
 
     switch (hparams.n_layer()) {
@@ -238,6 +241,25 @@ llama_model_modern_bert::graph::graph(const llama_model & model, const llm_graph
 
     if (n_layer_dec > 0) {
         cur = build_decision_head(model, cur, inp_attn, inp_out_ids);
+    } else if (hparams.pooling_type_cls == LLAMA_POOLING_TYPE_NONE &&
+               pooling_type == LLAMA_POOLING_TYPE_NONE &&
+               model.cls_out != nullptr) {
+        // ModernBertForTokenClassification: head.dense -> act_cls -> head.norm -> classifier
+        if (model.cls) {
+            cur = build_lora_mm(model.cls, cur);
+            if (model.cls_b) {
+                cur = ggml_add(ctx0, cur, model.cls_b);
+            }
+            cur = ggml_unary(ctx0, cur, hparams.act_cls);
+            if (model.cls_norm) {
+                cur = build_norm(cur, model.cls_norm, NULL, LLM_NORM, -1);
+            }
+        }
+        cur = build_lora_mm(model.cls_out, cur);
+        if (model.cls_out_b) {
+            cur = ggml_add(ctx0, cur, model.cls_out_b);
+        }
+        cb(cur, "result_token_cls", -1);
     }
 
     res->t_embd = cur;

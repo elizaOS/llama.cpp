@@ -14,7 +14,7 @@ if TYPE_CHECKING:
 from .base import ModelBase, SentencePieceTokenTypes, TextModel, gguf, jinja_str_or_json, logger
 
 
-@ModelBase.register("BertModel", "BertForMaskedLM", "CamembertModel", "BertForSequenceClassification")
+@ModelBase.register("BertModel", "BertForMaskedLM", "CamembertModel")
 @ModelBase.example("BAAI/bge-small-en-v1.5", "dangvantuan/sentence-camembert-base")
 class BertModel(TextModel):
     model_arch = gguf.MODEL_ARCH.BERT
@@ -35,7 +35,7 @@ class BertModel(TextModel):
         self._try_set_pooling_type()
 
         if self.cls_out_labels:
-            self.gguf_writer.add_classifier_output_labels([v for k, v in sorted(self.cls_out_labels.items())])
+            self.gguf_writer.add_classifier_output_labels([v for k, v in sorted(self.cls_out_labels.items(), key=lambda kv: int(kv[0]))])
 
     def set_vocab(self):
         tokens, toktypes, tokpre = self.get_vocab_base()
@@ -248,6 +248,30 @@ class BertModel(TextModel):
 
         special_vocab = gguf.SpecialVocab(self.dir_model, n_vocab=len(tokens))
         special_vocab.add_to_gguf(self.gguf_writer)
+
+
+@ModelBase.register("BertForSequenceClassification")
+@ModelBase.example("cross-encoder/ms-marco-MiniLM-L-12-v2")
+class BertForSequenceClassification(BertModel):
+    model_arch = gguf.MODEL_ARCH.BERT
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        if self.cls_out_labels is None:
+            self.cls_out_labels = self.hparams.get("id2label")
+
+    @classmethod
+    def filter_tensors(cls, item: tuple[str, Callable[[], Tensor]]) -> tuple[str, Callable[[], Tensor]] | None:
+        name, gen = item
+
+        name = name.replace("pooler.dense", "classifier.dense")
+
+        return super().filter_tensors((name, gen))
+
+    def set_gguf_parameters(self):
+        if "classifier.dense.weight" in self.model_tensors:
+            self.hparams.setdefault("classifier_activation", "tanh")
+        super().set_gguf_parameters()
 
 
 @ModelBase.register("DistilBertModel", "DistilBertForMaskedLM", "DistilBertForSequenceClassification")
@@ -605,10 +629,17 @@ class JinaBertV2Model(BertModel):
             raise NotImplementedError(f'Tokenizer {tokenizer_class} is not supported for JinaBertModel')
 
 
-@ModelBase.register("ModernBertModel", "ModernBertForMaskedLM", "ModernBertForSequenceClassification")
+@ModelBase.register("ModernBertModel", "ModernBertForMaskedLM", "ModernBertForSequenceClassification", "ModernBertForTokenClassification")
 @ModelBase.example("answerdotai/ModernBERT-base")
 class ModernBertModel(BertModel):
     model_arch = gguf.MODEL_ARCH.MODERN_BERT
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        archs = self.hparams.get("architectures") or []
+        self._is_token_classification = "ModernBertForTokenClassification" in archs
+        if self._is_token_classification:
+            self.hparams["classifier_pooling"] = "none"
 
     def set_vocab(self):
         self.gguf_writer.add_add_bos_token(True)
@@ -616,8 +647,32 @@ class ModernBertModel(BertModel):
         self.gguf_writer.add_add_sep_token(True)
         self._set_vocab_gpt2()
 
+    def get_vocab_base_pre(self, tokenizer) -> str:
+        try:
+            return super().get_vocab_base_pre(tokenizer)
+        except NotImplementedError:
+            # Pruned mmBERT vocabularies (e.g. nym-pii-multilingual-small) preserve
+            # the exact Gemma-2 / mmBERT Metaspace BPE pre-tokenizer structure while
+            # changing the BPE merge hash on the probe strings.
+            tok_json_path = self.dir_model / "tokenizer.json"
+            if tok_json_path.is_file():
+                tok_json = json.loads(tok_json_path.read_text(encoding="utf-8"))
+                pre = tok_json.get("pre_tokenizer") or {}
+                norm = tok_json.get("normalizer") or {}
+                model = tok_json.get("model") or {}
+                if (
+                    model.get("type") == "BPE"
+                    and pre.get("type") == "Metaspace"
+                    and pre.get("prepend_scheme") == "always"
+                    and norm.get("type") == "Replace"
+                ):
+                    logger.info("gguf: detected pruned mmbert Metaspace BPE tokenizer")
+                    return "mmbert"
+            raise
+
     def get_vocab_base(self) -> tuple[list[str], list[int], str]:
         tokens, toktypes, tokpre = super().get_vocab_base()
+        self.vocab_size = len(tokens)
         if tokpre == "mmbert":
             # the added tokens for runs of spaces are never matched by the reference tokenizer
             space = b"\xe2\x96\x81".decode("utf-8")
@@ -625,15 +680,26 @@ class ModernBertModel(BertModel):
                 if toktypes[i] == gguf.TokenType.USER_DEFINED and token and not token.strip(" "):
                     tokens[i] = space * len(token)
                     toktypes[i] = gguf.TokenType.NORMAL
+                elif (
+                    len(token) == 6
+                    and token.startswith("<0x")
+                    and token.endswith(">")
+                    and all(c in "0123456789ABCDEFabcdef" for c in token[3:5])
+                ):
+                    toktypes[i] = gguf.TokenType.BYTE
         return tokens, toktypes, tokpre
 
     def set_gguf_parameters(self):
         super().set_gguf_parameters()
+        if self._is_token_classification:
+            self.gguf_writer.add_pooling_type(gguf.PoolingType.NONE)
         self.gguf_writer.add_sliding_window(self.hparams["local_attention"])
-        if (sliding_window_pattern := self.hparams.get("global_attn_every_n_layers")) is not None:
+        if (layer_types := self.hparams.get("layer_types")) is not None and len(layer_types) == self.block_count:
+            self.gguf_writer.add_sliding_window_pattern([t == "sliding_attention" for t in layer_types])
+        elif (sliding_window_pattern := self.hparams.get("global_attn_every_n_layers")) is not None:
             self.gguf_writer.add_sliding_window_pattern(sliding_window_pattern)
         self.gguf_writer.add_rope_scaling_type(gguf.RopeScalingType.NONE)
-        self.gguf_writer.add_vocab_size(self.hparams["vocab_size"])
+        self.gguf_writer.add_vocab_size(self.vocab_size or self.hparams["vocab_size"])
         # FFN activation: ModernBert uses a GLU pair (ffn_up output is 2*n_ff). The
         # original ModernBERT uses GELU (-> GeGLU); some derivatives such as IBM
         # Granite Embedding 97m R2 use SiLU (-> SwiGLU). Persist this so the
