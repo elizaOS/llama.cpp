@@ -66,6 +66,7 @@ static constexpr int CLIENT_IDLE_TIMEOUT_MS = 30000;
 static constexpr int MAX_CONCURRENT_CLIENTS = 16;
 
 static volatile std::sig_atomic_t g_stop = 0;
+static std::atomic<int> g_active_clients{0};
 
 static void handle_signal(int) {
     g_stop = 1;
@@ -442,8 +443,7 @@ static void serve_client(
     int cli,
     EliInferenceContext * ctx,
     const std::string & allowed_dir,
-    int32_t n_gpu_layers,
-    std::atomic<int> & active_clients) {
+    int32_t n_gpu_layers) {
     struct timeval tv = {};
     tv.tv_sec = CLIENT_IO_TIMEOUT_SEC;
     tv.tv_usec = 0;
@@ -477,7 +477,7 @@ static void serve_client(
     }
 
     ::close(cli);
-    active_clients.fetch_sub(1, std::memory_order_release);
+    g_active_clients.fetch_sub(1, std::memory_order_release);
 }
 
 } // namespace
@@ -570,30 +570,35 @@ int main(int argc, char ** argv) {
     std::fprintf(stderr, "[eliza-inference-host] listening on %s (ABI v%s)\n",
                  socket_path.c_str(), eliza_inference_abi_version());
 
-    std::atomic<int> active_clients{0};
     while (!g_stop) {
         int cli = ::accept(srv, nullptr, nullptr);
         if (cli < 0) continue;
 
-        const int cur = active_clients.fetch_add(1, std::memory_order_acq_rel);
+        const int cur = g_active_clients.fetch_add(1, std::memory_order_acq_rel);
         if (cur >= MAX_CONCURRENT_CLIENTS) {
-            active_clients.fetch_sub(1, std::memory_order_release);
+            g_active_clients.fetch_sub(1, std::memory_order_release);
             send_frame(cli, make_err("BUSY", "too many concurrent clients"));
             ::close(cli);
             continue;
         }
 
-        std::thread([cli, ctx, allowed_dir, n_gpu_layers, &active_clients]() {
-            serve_client(cli, ctx, allowed_dir, n_gpu_layers, active_clients);
+        std::thread([cli, ctx, allowed_dir, n_gpu_layers]() {
+            serve_client(cli, ctx, allowed_dir, n_gpu_layers);
         }).detach();
     }
 
     ::close(srv);
     ::unlink(socket_path.c_str());
 
-    /* Wait briefly for active client threads to finish before destroying ctx. */
-    for (int i = 0; i < 40 && active_clients.load(std::memory_order_acquire) > 0; ++i) {
+    /* Wait up to (CLIENT_IO_TIMEOUT_SEC + 2)s for in-flight client threads to
+     * finish cleanly before destroying ctx; if any remain blocked, exit without
+     * destroying ctx so detached threads never hit a use-after-free. */
+    const int max_wait_ticks = (CLIENT_IO_TIMEOUT_SEC + 2) * 20;
+    for (int i = 0; i < max_wait_ticks && g_active_clients.load(std::memory_order_acquire) > 0; ++i) {
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    if (g_active_clients.load(std::memory_order_acquire) > 0) {
+        std::_Exit(0);
     }
 
     eliza_inference_destroy(ctx);

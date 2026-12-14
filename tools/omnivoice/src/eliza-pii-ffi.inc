@@ -265,7 +265,11 @@ static int eliza_pii_load_slot_locked(
     lctx = new_ctx;
     loaded_path = gguf_path;
     loaded_gpu_layers = resolved_gpu;
-    loaded_n_ctx = (int) llama_n_ctx(new_ctx);
+    loaded_n_ctx = (int) std::min({
+        llama_n_ctx(new_ctx),
+        llama_n_batch(new_ctx),
+        llama_n_ubatch(new_ctx)
+    });
     return ELIZA_OK;
 }
 
@@ -1239,12 +1243,17 @@ int eliza_inference_pii_load(
 
     const int det_default_ctx = std::max(512, eliza_int_env_or_default("ELIZA_PII_N_CTX", 512));
     llama_model * prev_det = ctx->pii_detector_model;
+    const std::string prev_path = ctx->pii_detector_path;
+    const int32_t prev_gpu = ctx->pii_detector_gpu_layers;
     rc = eliza_pii_load_slot_locked(
         detector_gguf_path, n_gpu_layers, LLAMA_POOLING_TYPE_NONE, det_default_ctx,
         ctx->pii_detector_model, ctx->pii_detector_ctx,
         ctx->pii_detector_path, ctx->pii_detector_gpu_layers, ctx->pii_detector_n_ctx,
         out_error);
-    if (rc == ELIZA_OK && ctx->pii_detector_model != prev_det) {
+    if (rc == ELIZA_OK &&
+        (ctx->pii_detector_model != prev_det ||
+         ctx->pii_detector_path != prev_path ||
+         ctx->pii_detector_gpu_layers != prev_gpu)) {
         eliza_pii_cache_detector_labels(
             ctx->pii_detector_model, ctx->pii_detector_labels, ctx->pii_detector_o_id);
     }
@@ -1476,6 +1485,12 @@ int eliza_inference_pii_detect_batch(
     *out_spans_per_text = nullptr;
     *out_n_spans_per_text = nullptr;
     if (n_texts == 0) return ELIZA_OK;
+    for (size_t i = 0; i < n_texts; ++i) {
+        if (!texts[i] && text_lens[i] > 0) {
+            eliza_set_error(out_error, "[libelizainference] pii_detect_batch: NULL text with non-zero length");
+            return ELIZA_ERR_INVALID_ARG;
+        }
+    }
 
     eliza_pii_detect_config_t cfg = { 0.5f, 0, 480, 64, 1, 1 };
     if (config) cfg = *config;
@@ -1637,6 +1652,12 @@ int eliza_inference_pii_scan_batch(
     }
     *out_results = nullptr;
     if (n_texts == 0) return ELIZA_OK;
+    for (size_t i = 0; i < n_texts; ++i) {
+        if (!texts[i] && text_lens[i] > 0) {
+            eliza_set_error(out_error, "[libelizainference] pii_scan_batch: NULL text with non-zero length");
+            return ELIZA_ERR_INVALID_ARG;
+        }
+    }
 
     eliza_pii_scan_config_t cfg = {};
     cfg.route_threshold      = 0.5f;
