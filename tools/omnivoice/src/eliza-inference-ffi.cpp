@@ -263,9 +263,23 @@ struct EliInferenceContext {
     std::map<std::string, EliParadeeSlot> paradee_slots;
     std::mutex paradee_mutex;
 #endif
-    /* Dedicated local PII router + token-classification NER slots (ABI v22).
+    /* Dedicated local PII router + token-classification NER slots (ABI v22/v23).
      * Independent of llm_model / llm_mutex so PII scanning never evicts the
      * streaming-LLM KV cache. Protected by pii_mutex. */
+    struct PiiLabelInfo {
+        std::string base;
+        bool is_o = false;
+        bool is_inside = false;
+        bool is_auth = false;
+    };
+    struct PiiBatchScratch {
+        std::vector<llama_token> tokens;
+        std::vector<llama_pos> pos;
+        std::vector<int32_t> n_seq_id;
+        std::vector<llama_seq_id> seq_ids;
+        std::vector<llama_seq_id *> seq_id_ptrs;
+        std::vector<int8_t> logits;
+    };
     std::mutex pii_mutex;
     llama_model * pii_router_model = nullptr;
     llama_context * pii_router_ctx = nullptr;
@@ -277,6 +291,9 @@ struct EliInferenceContext {
     std::string pii_detector_path;
     int32_t pii_detector_gpu_layers = -1;
     int pii_detector_n_ctx = 0;
+    std::vector<PiiLabelInfo> pii_detector_labels;
+    int pii_detector_o_id = 0;
+    PiiBatchScratch pii_batch;
 };
 
 /* M3 seam accessor (declared in llm-backend.h): hand a backend's open() the

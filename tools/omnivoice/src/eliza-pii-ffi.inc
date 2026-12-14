@@ -1,9 +1,20 @@
 /* ===================================================================== *
- * Local PII Routing & Token-Classification NER (ABI v22)
+ * Local PII Routing & Token-Classification NER (ABI v22 / v23)
  *
  * Included by eliza-inference-ffi.cpp. Runs dedicated lightweight
  * BERT / ModernBERT encoder models under ctx->pii_mutex so chat LLM
  * models and KV caches are never evicted or blocked.
+ *
+ * ABI v23 performance optimizations:
+ *   - Direct `llama_encode` on encoder-only contexts (no decode fallback)
+ *   - Multi-sequence varlen packing (`seq_id` block-diagonal masking) for
+ *     both `eliza_inference_pii_detect_batch` / `scan_batch` AND multi-window
+ *     long documents
+ *   - Pre-allocated reusable `llama_batch` scratch buffers
+ *   - Cached per-class BIO label metadata (zero inner-loop std::string allocs)
+ *   - Zero-copy logit reading directly from `llama_get_embeddings_ith`
+ *   - Mathematically exact O-logit margin short-circuit skipping expf() on
+ *     confident O tokens (bit-for-bit identical output to full softmax)
  * ===================================================================== */
 
 #include <algorithm>
@@ -15,6 +26,8 @@
 #include <vector>
 
 namespace {
+
+static constexpr int32_t ELIZA_PII_MAX_SEQ = 32;
 
 static inline float eliza_pii_sigmoid(float x) {
     if (x >= 0.0f) {
@@ -88,6 +101,50 @@ static bool eliza_pii_has_non_latin_script(const char * text, size_t len) {
     return false;
 }
 
+static bool eliza_pii_is_auth_label(const std::string & base) {
+    return base == "API_KEY" || base == "PASSWORD" || base == "PIN" || base == "USERNAME";
+}
+
+static void eliza_pii_cache_detector_labels(
+    const llama_model * model,
+    std::vector<EliInferenceContext::PiiLabelInfo> & out_labels,
+    int & out_o_id) {
+    out_labels.clear();
+    out_o_id = 0;
+    if (!model) return;
+    const int n_cls = (int) llama_model_n_cls_out(model);
+    if (n_cls <= 0) return;
+    out_labels.resize((size_t) n_cls);
+    for (int i = 0; i < n_cls; ++i) {
+        const char * raw = llama_model_cls_label(model, (uint32_t) i);
+        auto & info = out_labels[(size_t) i];
+        if (!raw || std::strcmp(raw, "O") == 0) {
+            info.base = "O";
+            info.is_o = true;
+            info.is_inside = false;
+            info.is_auth = false;
+            if (raw && std::strcmp(raw, "O") == 0) {
+                out_o_id = i;
+            }
+        } else if (raw[0] == 'B' && raw[1] == '-') {
+            info.base = raw + 2;
+            info.is_o = false;
+            info.is_inside = false;
+            info.is_auth = eliza_pii_is_auth_label(info.base);
+        } else if (raw[0] == 'I' && raw[1] == '-') {
+            info.base = raw + 2;
+            info.is_o = false;
+            info.is_inside = true;
+            info.is_auth = eliza_pii_is_auth_label(info.base);
+        } else {
+            info.base = raw;
+            info.is_o = false;
+            info.is_inside = false;
+            info.is_auth = eliza_pii_is_auth_label(info.base);
+        }
+    }
+}
+
 static void eliza_pii_free_slot(llama_model * & model, llama_context * & lctx,
                                 std::string & path, int32_t & gpu_layers, int & n_ctx) {
     if (lctx) {
@@ -101,6 +158,39 @@ static void eliza_pii_free_slot(llama_model * & model, llama_context * & lctx,
     path.clear();
     gpu_layers = -1;
     n_ctx = 0;
+}
+
+static llama_batch eliza_pii_prepare_batch(
+    EliInferenceContext::PiiBatchScratch & scratch,
+    int32_t n_tokens) {
+    const size_t n = (size_t) n_tokens;
+    scratch.tokens.resize(n);
+    scratch.pos.resize(n);
+    scratch.n_seq_id.resize(n);
+    scratch.seq_ids.resize(n);
+    scratch.seq_id_ptrs.resize(n);
+    scratch.logits.resize(n);
+    for (size_t i = 0; i < n; ++i) {
+        scratch.n_seq_id[i] = 1;
+        scratch.seq_id_ptrs[i] = &scratch.seq_ids[i];
+    }
+    llama_batch batch = {};
+    batch.n_tokens = n_tokens;
+    batch.token    = scratch.tokens.data();
+    batch.embd     = nullptr;
+    batch.pos      = scratch.pos.data();
+    batch.n_seq_id = scratch.n_seq_id.data();
+    batch.seq_id   = scratch.seq_id_ptrs.data();
+    batch.logits   = scratch.logits.data();
+    return batch;
+}
+
+static int eliza_pii_run_batch(llama_context * lctx, llama_batch & batch) {
+    if (llama_memory_t mem = llama_get_memory(lctx)) {
+        llama_memory_clear(mem, true);
+        return llama_decode(lctx, batch);
+    }
+    return llama_encode(lctx, batch);
 }
 
 static int eliza_pii_load_slot_locked(
@@ -156,6 +246,8 @@ static int eliza_pii_load_slot_locked(
     cparams.n_ctx = (uint32_t) n_ctx;
     cparams.n_batch = (uint32_t) n_ctx;
     cparams.n_ubatch = (uint32_t) n_ctx;
+    cparams.n_seq_max = (uint32_t) ELIZA_PII_MAX_SEQ;
+    cparams.kv_unified = true;
     cparams.n_threads = pii_threads;
     cparams.n_threads_batch = pii_threads;
     cparams.embeddings = true;
@@ -173,11 +265,12 @@ static int eliza_pii_load_slot_locked(
     lctx = new_ctx;
     loaded_path = gguf_path;
     loaded_gpu_layers = resolved_gpu;
-    loaded_n_ctx = n_ctx;
+    loaded_n_ctx = (int) llama_n_ctx(new_ctx);
     return ELIZA_OK;
 }
 
 static int eliza_pii_eval_rank_ids_locked(
+    EliInferenceContext * ctx,
     llama_model * model,
     llama_context * lctx,
     int n_ctx,
@@ -200,19 +293,18 @@ static int eliza_pii_eval_rank_ids_locked(
     }
     const int32_t n_tok = (int32_t) std::min<size_t>(n_tokens, (size_t) n_ctx);
 
-    if (llama_memory_t mem = llama_get_memory(lctx)) {
-        llama_memory_clear(mem, true);
+    llama_batch batch = eliza_pii_prepare_batch(ctx->pii_batch, n_tok);
+    for (int32_t i = 0; i < n_tok; ++i) {
+        ctx->pii_batch.tokens[(size_t) i]  = (llama_token) token_ids[i];
+        ctx->pii_batch.pos[(size_t) i]     = i;
+        ctx->pii_batch.seq_ids[(size_t) i] = 0;
+        ctx->pii_batch.logits[(size_t) i]  = 1;
     }
-    llama_set_embeddings(lctx, true);
 
-    std::vector<llama_token> toks((size_t) n_tok);
-    for (int32_t i = 0; i < n_tok; ++i) toks[(size_t) i] = (llama_token) token_ids[i];
-
-    llama_batch batch = llama_batch_get_one(toks.data(), n_tok);
-    const int rc = llama_decode(lctx, batch);
+    const int rc = eliza_pii_run_batch(lctx, batch);
     if (rc != 0) {
         eliza_set_error(out_error,
-            "[libelizainference] pii_route: llama_decode rc=" + std::to_string(rc));
+            "[libelizainference] pii_route: llama_encode rc=" + std::to_string(rc));
         return ELIZA_ERR_FFI_FAULT;
     }
     const float * emb = llama_get_embeddings_seq(lctx, 0);
@@ -226,6 +318,7 @@ static int eliza_pii_eval_rank_ids_locked(
 }
 
 static int eliza_pii_eval_token_cls_ids_locked(
+    EliInferenceContext * ctx,
     llama_model * model,
     llama_context * lctx,
     int n_ctx,
@@ -254,27 +347,19 @@ static int eliza_pii_eval_token_cls_ids_locked(
         return ELIZA_ERR_BUNDLE_INVALID;
     }
 
-    if (llama_memory_t mem = llama_get_memory(lctx)) {
-        llama_memory_clear(mem, true);
-    }
-    llama_set_embeddings(lctx, true);
-
     const int32_t n_tok = (int32_t) n_tokens;
-    llama_batch batch = llama_batch_init(n_tok, 0, 1);
-    batch.n_tokens = n_tok;
+    llama_batch batch = eliza_pii_prepare_batch(ctx->pii_batch, n_tok);
     for (int32_t i = 0; i < n_tok; ++i) {
-        batch.token[i]     = (llama_token) token_ids[i];
-        batch.pos[i]       = i;
-        batch.n_seq_id[i]  = 1;
-        batch.seq_id[i][0] = 0;
-        batch.logits[i]    = 1;
+        ctx->pii_batch.tokens[(size_t) i]  = (llama_token) token_ids[i];
+        ctx->pii_batch.pos[(size_t) i]     = i;
+        ctx->pii_batch.seq_ids[(size_t) i] = 0;
+        ctx->pii_batch.logits[(size_t) i]  = 1;
     }
 
-    const int rc = llama_decode(lctx, batch);
-    llama_batch_free(batch);
+    const int rc = eliza_pii_run_batch(lctx, batch);
     if (rc != 0) {
         eliza_set_error(out_error,
-            "[libelizainference] pii_detect: llama_decode rc=" + std::to_string(rc));
+            "[libelizainference] pii_detect: llama_encode rc=" + std::to_string(rc));
         return ELIZA_ERR_FFI_FAULT;
     }
 
@@ -440,9 +525,17 @@ struct EliDecodedSpan {
     size_t end = 0;
     float prob_sum = 0.0f;
     uint32_t token_count = 0;
+    bool is_auth = false;
 };
 
-static void eliza_pii_argmax_softmax(const float * row, int n_cls, int & best_idx, float & best_prob) {
+/* Fast exact argmax check: if O is the argmax, skip all expf() calls. */
+static inline bool eliza_pii_argmax_softmax_fast(
+    const float * row,
+    int n_cls,
+    int o_id,
+    float threshold,
+    int & best_idx,
+    float & best_prob) {
     float max_v = -std::numeric_limits<float>::infinity();
     best_idx = 0;
     for (int i = 0; i < n_cls; ++i) {
@@ -451,33 +544,56 @@ static void eliza_pii_argmax_softmax(const float * row, int n_cls, int & best_id
             best_idx = i;
         }
     }
+    if (best_idx == o_id) {
+        best_prob = 0.0f;
+        return false;
+    }
     float sum = 0.0f;
     for (int i = 0; i < n_cls; ++i) {
         sum += std::exp(row[i] - max_v);
     }
     best_prob = sum > 0.0f ? (1.0f / sum) : 0.0f;
+    return best_prob >= threshold;
 }
 
-static void eliza_pii_recall_first_softmax(const float * row, int n_cls, int o_id, int & best_idx, float & entity_mass) {
-    float max_v = -std::numeric_limits<float>::infinity();
-    for (int i = 0; i < n_cls; ++i) {
-        if (row[i] > max_v) max_v = row[i];
-    }
-    float sum = 0.0f;
-    float o_exp = 0.0f;
-    float best_e = -1.0f;
+/* Fast exact recall_first check:
+ * 1 - P(O) = S / (1 + S) where S = sum_{i != o_id} exp(row[i] - o_v)
+ * <= (n_cls - 1) * exp(max_non_o - o_v).
+ * Whenever (o_v - max_non_o) > o_margin = ln((n_cls - 1) * (1 - thr) / thr),
+ * 1 - P(O) < thr is mathematically guaranteed -> skip all expf() calls! */
+static inline bool eliza_pii_recall_first_softmax_fast(
+    const float * row,
+    int n_cls,
+    int o_id,
+    float threshold,
+    float o_margin,
+    int & best_idx,
+    float & entity_mass) {
+    const float o_v = row[o_id];
+    float max_non_o = -std::numeric_limits<float>::infinity();
     best_idx = o_id;
     for (int i = 0; i < n_cls; ++i) {
-        const float e = std::exp(row[i] - max_v);
-        sum += e;
-        if (i == o_id) {
-            o_exp = e;
-        } else if (e > best_e) {
-            best_e = e;
+        if (i == o_id) continue;
+        if (row[i] > max_non_o) {
+            max_non_o = row[i];
             best_idx = i;
         }
     }
+    if (o_v - max_non_o > o_margin) {
+        best_idx = o_id;
+        entity_mass = 0.0f;
+        return false;
+    }
+    const float max_v = o_v > max_non_o ? o_v : max_non_o;
+    float sum = 0.0f;
+    float o_exp = 0.0f;
+    for (int i = 0; i < n_cls; ++i) {
+        const float e = std::exp(row[i] - max_v);
+        sum += e;
+        if (i == o_id) o_exp = e;
+    }
     entity_mass = sum > 0.0f ? (1.0f - o_exp / sum) : 0.0f;
+    return entity_mass >= threshold;
 }
 
 static void eliza_pii_snap_utf8_bounds(const char * text, size_t text_len, size_t & start, size_t & end) {
@@ -489,10 +605,6 @@ static void eliza_pii_snap_utf8_bounds(const char * text, size_t text_len, size_
     while (end < text_len && eliza_utf8_is_cont((uint8_t) text[end])) {
         ++end;
     }
-}
-
-static bool eliza_pii_is_auth_label(const std::string & base) {
-    return base == "API_KEY" || base == "PASSWORD" || base == "PIN" || base == "USERNAME";
 }
 
 static void eliza_pii_trim_ws(const char * text, size_t & start, size_t & end) {
@@ -522,92 +634,97 @@ static void eliza_pii_expand_secret_token(const char * text, size_t text_len, si
     while (end > start && text[end - 1] == '.') --end;
 }
 
-static std::vector<EliDecodedSpan> eliza_pii_decode_bio_window(
-    const llama_model * model,
-    const float * logits,
+/* Zero-copy BIO window decoder reading directly from `llama_get_embeddings_ith`
+ * using cached per-class label metadata and exact O-logit margin skipping. */
+static bool eliza_pii_decode_bio_window_direct(
+    llama_context * lctx,
+    int32_t batch_base_idx,
     int n_cls,
     int o_id,
-    const std::vector<EliTokenOffset> & win_offsets, /* includes BOS at 0, EOS at end */
+    const std::vector<EliInferenceContext::PiiLabelInfo> & labels,
+    const std::vector<EliTokenOffset> & win_offsets,
     size_t chunk_byte_offset,
     const char * full_text,
     size_t full_text_len,
     float threshold,
     bool recall_first,
-    bool merge_fragments) {
-    std::vector<EliDecodedSpan> spans;
+    bool merge_fragments,
+    std::vector<EliDecodedSpan> & out_spans,
+    char ** out_error) {
+    out_spans.clear();
     EliDecodedSpan cur;
     bool has_cur = false;
+
+    const float o_margin =
+        (recall_first && threshold > 0.0f && threshold < 1.0f && n_cls > 1)
+            ? std::log((float) (n_cls - 1) * (1.0f - threshold) / threshold) + 1e-4f
+            : std::numeric_limits<float>::infinity();
 
     const size_t n_tok = win_offsets.size();
     for (size_t i = 0; i < n_tok; ++i) {
         const auto & tok = win_offsets[i];
         if (tok.is_special || tok.start_byte == tok.end_byte) continue;
 
-        const float * row = logits + i * (size_t) n_cls;
-        int best_idx = o_id;
-        float prob = 0.0f;
-        if (recall_first) {
-            eliza_pii_recall_first_softmax(row, n_cls, o_id, best_idx, prob);
-        } else {
-            eliza_pii_argmax_softmax(row, n_cls, best_idx, prob);
+        const float * row = llama_get_embeddings_ith(lctx, batch_base_idx + (int32_t) i);
+        if (!row) {
+            eliza_set_error(out_error,
+                "[libelizainference] pii_detect: llama_get_embeddings_ith returned NULL at batch idx " +
+                std::to_string(batch_base_idx + (int32_t) i));
+            return false;
         }
 
-        const char * raw_label = llama_model_cls_label(model, (uint32_t) best_idx);
-        const std::string label = raw_label ? std::string(raw_label) : std::string("O");
+        int best_idx = o_id;
+        float prob = 0.0f;
+        const bool is_entity = recall_first
+            ? eliza_pii_recall_first_softmax_fast(row, n_cls, o_id, threshold, o_margin, best_idx, prob)
+            : eliza_pii_argmax_softmax_fast(row, n_cls, o_id, threshold, best_idx, prob);
 
-        if (label == "O" || prob < threshold) {
+        if (!is_entity || best_idx < 0 || (size_t) best_idx >= labels.size() || labels[(size_t) best_idx].is_o) {
             if (has_cur) {
-                spans.push_back(cur);
+                out_spans.push_back(std::move(cur));
                 has_cur = false;
             }
             continue;
         }
 
-        bool is_inside = false;
-        std::string base = label;
-        if (label.rfind("B-", 0) == 0) {
-            base = label.substr(2);
-        } else if (label.rfind("I-", 0) == 0) {
-            is_inside = true;
-            base = label.substr(2);
-        }
-
+        const auto & linfo = labels[(size_t) best_idx];
         const size_t abs_start = chunk_byte_offset + tok.start_byte;
         const size_t abs_end   = chunk_byte_offset + tok.end_byte;
 
-        if (has_cur && is_inside && cur.base_label == base) {
+        if (has_cur && linfo.is_inside && cur.base_label == linfo.base) {
             cur.end = abs_end;
             cur.prob_sum += prob;
             cur.token_count += 1;
         } else {
-            if (has_cur) spans.push_back(cur);
-            cur.base_label = base;
+            if (has_cur) out_spans.push_back(std::move(cur));
+            cur.base_label = linfo.base;
             cur.label_id = best_idx;
             cur.start = abs_start;
             cur.end = abs_end;
             cur.prob_sum = prob;
             cur.token_count = 1;
+            cur.is_auth = linfo.is_auth;
             has_cur = true;
         }
     }
-    if (has_cur) spans.push_back(cur);
+    if (has_cur) out_spans.push_back(std::move(cur));
 
-    for (auto & sp : spans) {
+    for (auto & sp : out_spans) {
         eliza_pii_snap_utf8_bounds(full_text, full_text_len, sp.start, sp.end);
         eliza_pii_trim_ws(full_text, sp.start, sp.end);
     }
-    spans.erase(
-        std::remove_if(spans.begin(), spans.end(),
+    out_spans.erase(
+        std::remove_if(out_spans.begin(), out_spans.end(),
                        [](const EliDecodedSpan & s) { return s.start >= s.end; }),
-        spans.end());
+        out_spans.end());
 
-    if (!merge_fragments || spans.size() <= 1) {
-        return spans;
+    if (!merge_fragments || out_spans.size() <= 1) {
+        return true;
     }
 
     std::vector<EliDecodedSpan> merged;
-    merged.reserve(spans.size());
-    for (auto & sp : spans) {
+    merged.reserve(out_spans.size());
+    for (auto & sp : out_spans) {
         if (!merged.empty()) {
             auto & last = merged.back();
             if (last.base_label == sp.base_label && sp.start >= last.end && sp.start <= full_text_len) {
@@ -628,7 +745,8 @@ static std::vector<EliDecodedSpan> eliza_pii_decode_bio_window(
         }
         merged.push_back(std::move(sp));
     }
-    return merged;
+    out_spans.swap(merged);
+    return true;
 }
 
 static void eliza_pii_deduplicate(std::vector<EliDecodedSpan> & spans) {
@@ -655,17 +773,23 @@ static void eliza_pii_deduplicate(std::vector<EliDecodedSpan> & spans) {
     spans.swap(out);
 }
 
-static int eliza_pii_route_text_locked(
+/* Packed multi-sequence router batch evaluator: packs routing windows across
+ * one or more texts into single `llama_encode` calls using distinct `seq_id`s. */
+static int eliza_pii_route_batch_locked(
+    EliInferenceContext * ctx,
     llama_model * model,
     llama_context * lctx,
     int n_ctx,
-    const char * text,
-    size_t text_len,
+    const char * const * texts,
+    const size_t * text_lens,
+    const std::vector<size_t> & active_indices,
     int32_t window_tokens,
     int32_t window_overlap,
     bool apply_sigmoid,
-    std::vector<float> & out_scores,
+    std::vector<std::vector<float>> & out_scores_by_slot,
     char ** out_error) {
+    out_scores_by_slot.assign(active_indices.size(), {});
+    if (active_indices.empty()) return ELIZA_OK;
     if (!model || !lctx) {
         eliza_set_error(out_error, "[libelizainference] pii_route: router model not loaded");
         return ELIZA_ERR_INVALID_ARG;
@@ -680,67 +804,347 @@ static int eliza_pii_route_text_locked(
     int32_t max_win = window_tokens > 0 ? window_tokens : 128;
     if (max_win > n_ctx) max_win = n_ctx;
     if (max_win < 4) max_win = 4;
-    const int32_t content_win = max_win - 2; /* reserve [CLS] and [SEP] */
+    const int32_t content_win = max_win - 2;
     int32_t overlap = window_overlap >= 0 ? window_overlap : 32;
     if (overlap >= content_win) overlap = content_win / 2;
     const int32_t step = std::max<int32_t>(1, content_win - overlap);
-
-    /* Tokenize without special tokens so we can wrap each window cleanly with [CLS] ... [SEP] */
-    if (text_len > (size_t) INT32_MAX) {
-        eliza_set_error(out_error, "[libelizainference] pii_route: text_len exceeds INT32_MAX");
-        return ELIZA_ERR_INVALID_ARG;
-    }
-    int32_t need = llama_tokenize(vocab, text, (int32_t) text_len, nullptr, 0, false, false);
-    if (need == INT32_MIN) {
-        eliza_set_error(out_error, "[libelizainference] pii_route: tokenized sequence too large");
-        return ELIZA_ERR_INVALID_ARG;
-    }
-    int32_t cap = need < 0 ? -need : need;
-    std::vector<llama_token> content((size_t) cap);
-    if (cap > 0) {
-        int32_t n_tok = llama_tokenize(vocab, text, (int32_t) text_len, content.data(), cap, false, false);
-        if (n_tok < 0) {
-            eliza_set_error(out_error, "[libelizainference] pii_route: tokenize failed");
-            return ELIZA_ERR_FFI_FAULT;
-        }
-        content.resize((size_t) n_tok);
-    }
 
     const llama_token bos_tok = llama_vocab_bos(vocab);
     const llama_token sep_tok = llama_vocab_sep(vocab) != LLAMA_TOKEN_NULL
                                     ? llama_vocab_sep(vocab)
                                     : llama_vocab_eos(vocab);
 
-    out_scores.assign((size_t) n_cls, -std::numeric_limits<float>::infinity());
-    std::vector<int32_t> win_ids;
-    std::vector<float> win_logits;
+    struct RouteWindow {
+        size_t slot_idx;
+        std::vector<llama_token> ids;
+    };
+    std::vector<RouteWindow> windows;
+    windows.reserve(active_indices.size());
 
-    size_t start = 0;
-    do {
-        const size_t end = std::min<size_t>(content.size(), start + (size_t) content_win);
-        win_ids.clear();
-        if (bos_tok != LLAMA_TOKEN_NULL) win_ids.push_back((int32_t) bos_tok);
-        for (size_t i = start; i < end; ++i) win_ids.push_back((int32_t) content[i]);
-        if (sep_tok != LLAMA_TOKEN_NULL) win_ids.push_back((int32_t) sep_tok);
+    for (size_t s = 0; s < active_indices.size(); ++s) {
+        const size_t t_idx = active_indices[s];
+        const char * text = texts[t_idx] ? texts[t_idx] : "";
+        const size_t text_len = text_lens[t_idx];
+        if (text_len > (size_t) INT32_MAX) {
+            eliza_set_error(out_error, "[libelizainference] pii_route: text_len exceeds INT32_MAX");
+            return ELIZA_ERR_INVALID_ARG;
+        }
+        out_scores_by_slot[s].assign((size_t) n_cls, -std::numeric_limits<float>::infinity());
 
-        int rc = eliza_pii_eval_rank_ids_locked(
-            model, lctx, n_ctx, win_ids.data(), win_ids.size(), win_logits, out_error);
-        if (rc != ELIZA_OK) return rc;
-
-        for (int c = 0; c < n_cls; ++c) {
-            const float val = apply_sigmoid ? eliza_pii_sigmoid(win_logits[(size_t) c])
-                                            : win_logits[(size_t) c];
-            if (val > out_scores[(size_t) c]) out_scores[(size_t) c] = val;
+        int32_t need = llama_tokenize(vocab, text, (int32_t) text_len, nullptr, 0, false, false);
+        if (need == INT32_MIN) {
+            eliza_set_error(out_error, "[libelizainference] pii_route: tokenized sequence too large");
+            return ELIZA_ERR_INVALID_ARG;
+        }
+        int32_t cap = need < 0 ? -need : need;
+        std::vector<llama_token> content((size_t) cap);
+        if (cap > 0) {
+            int32_t n_tok = llama_tokenize(vocab, text, (int32_t) text_len, content.data(), cap, false, false);
+            if (n_tok < 0) {
+                eliza_set_error(out_error, "[libelizainference] pii_route: tokenize failed");
+                return ELIZA_ERR_FFI_FAULT;
+            }
+            content.resize((size_t) n_tok);
         }
 
-        if (end >= content.size()) break;
-        start += (size_t) step;
-    } while (start < content.size());
+        size_t start = 0;
+        do {
+            const size_t end = std::min<size_t>(content.size(), start + (size_t) content_win);
+            RouteWindow rw;
+            rw.slot_idx = s;
+            rw.ids.reserve((end - start) + 2);
+            if (bos_tok != LLAMA_TOKEN_NULL) rw.ids.push_back(bos_tok);
+            for (size_t i = start; i < end; ++i) rw.ids.push_back(content[i]);
+            if (sep_tok != LLAMA_TOKEN_NULL) rw.ids.push_back(sep_tok);
+            if (!rw.ids.empty()) {
+                windows.push_back(std::move(rw));
+            }
+            if (end >= content.size()) break;
+            start += (size_t) step;
+        } while (start < content.size());
+    }
+
+    size_t w_idx = 0;
+    while (w_idx < windows.size()) {
+        int32_t total_toks = 0;
+        int32_t n_seqs = 0;
+        size_t w_end = w_idx;
+        while (w_end < windows.size() && n_seqs < ELIZA_PII_MAX_SEQ) {
+            const int32_t wlen = (int32_t) windows[w_end].ids.size();
+            if (n_seqs > 0 && total_toks + wlen > n_ctx) break;
+            total_toks += wlen;
+            ++n_seqs;
+            ++w_end;
+        }
+
+        llama_batch batch = eliza_pii_prepare_batch(ctx->pii_batch, total_toks);
+        int32_t cursor = 0;
+        for (size_t w = w_idx; w < w_end; ++w) {
+            const llama_seq_id sid = (llama_seq_id) (w - w_idx);
+            const auto & ids = windows[w].ids;
+            for (size_t i = 0; i < ids.size(); ++i) {
+                ctx->pii_batch.tokens[(size_t) cursor]  = ids[i];
+                ctx->pii_batch.pos[(size_t) cursor]     = (llama_pos) i;
+                ctx->pii_batch.seq_ids[(size_t) cursor] = sid;
+                ctx->pii_batch.logits[(size_t) cursor]  = 1;
+                ++cursor;
+            }
+        }
+
+        const int rc = eliza_pii_run_batch(lctx, batch);
+        if (rc != 0) {
+            eliza_set_error(out_error,
+                "[libelizainference] pii_route: llama_encode rc=" + std::to_string(rc));
+            return ELIZA_ERR_FFI_FAULT;
+        }
+
+        for (size_t w = w_idx; w < w_end; ++w) {
+            const llama_seq_id sid = (llama_seq_id) (w - w_idx);
+            const float * emb = llama_get_embeddings_seq(lctx, sid);
+            if (!emb) {
+                eliza_set_error(out_error,
+                    "[libelizainference] pii_route: llama_get_embeddings_seq returned NULL for seq " +
+                    std::to_string(sid));
+                return ELIZA_ERR_FFI_FAULT;
+            }
+            auto & scores = out_scores_by_slot[windows[w].slot_idx];
+            for (int c = 0; c < n_cls; ++c) {
+                const float val = apply_sigmoid ? eliza_pii_sigmoid(emb[c]) : emb[c];
+                if (val > scores[(size_t) c]) scores[(size_t) c] = val;
+            }
+        }
+
+        w_idx = w_end;
+    }
 
     return ELIZA_OK;
 }
 
+static int eliza_pii_route_text_locked(
+    EliInferenceContext * ctx,
+    llama_model * model,
+    llama_context * lctx,
+    int n_ctx,
+    const char * text,
+    size_t text_len,
+    int32_t window_tokens,
+    int32_t window_overlap,
+    bool apply_sigmoid,
+    std::vector<float> & out_scores,
+    char ** out_error) {
+    const char * texts[1] = { text };
+    const size_t lens[1] = { text_len };
+    std::vector<size_t> active = { 0 };
+    std::vector<std::vector<float>> scores_by_slot;
+    int rc = eliza_pii_route_batch_locked(
+        ctx, model, lctx, n_ctx, texts, lens, active,
+        window_tokens, window_overlap, apply_sigmoid, scores_by_slot, out_error);
+    if (rc != ELIZA_OK) return rc;
+    out_scores = std::move(scores_by_slot[0]);
+    return ELIZA_OK;
+}
+
+/* Packed multi-sequence token-classification NER batch evaluator.
+ * Packs short inputs AND multi-window long inputs into single `llama_encode`
+ * dispatches with distinct `seq_id`s (exact block-diagonal attention masking). */
+static int eliza_pii_detect_batch_locked(
+    EliInferenceContext * ctx,
+    llama_model * model,
+    llama_context * lctx,
+    int n_ctx,
+    const char * const * texts,
+    const size_t * text_lens,
+    const std::vector<size_t> & active_indices,
+    const eliza_pii_detect_config_t & cfg,
+    std::vector<std::vector<EliDecodedSpan>> & out_spans_by_slot,
+    char ** out_error) {
+    out_spans_by_slot.assign(active_indices.size(), {});
+    if (active_indices.empty()) return ELIZA_OK;
+    if (!model || !lctx) {
+        eliza_set_error(out_error, "[libelizainference] pii_detect: detector model not loaded");
+        return ELIZA_ERR_INVALID_ARG;
+    }
+
+    const llama_vocab * vocab = llama_model_get_vocab(model);
+    const int n_cls = (int) llama_model_n_cls_out(model);
+    if (n_cls <= 0) {
+        eliza_set_error(out_error, "[libelizainference] pii_detect: model has n_cls_out == 0");
+        return ELIZA_ERR_BUNDLE_INVALID;
+    }
+
+    if ((int) ctx->pii_detector_labels.size() != n_cls) {
+        eliza_pii_cache_detector_labels(model, ctx->pii_detector_labels, ctx->pii_detector_o_id);
+    }
+    const int o_id = ctx->pii_detector_o_id;
+    const auto & labels = ctx->pii_detector_labels;
+
+    const float threshold = cfg.threshold > 0.0f ? cfg.threshold : 0.5f;
+    const bool recall_first = cfg.recall_first != 0;
+    const bool merge_fragments = cfg.merge_fragments != 0;
+    const bool clean_spans = cfg.clean_spans != 0;
+
+    int32_t win_tokens = cfg.window_tokens > 0 ? cfg.window_tokens : 480;
+    if (win_tokens + 2 > n_ctx) win_tokens = std::max<int32_t>(16, n_ctx - 2);
+    int32_t overlap = cfg.window_overlap >= 0 ? cfg.window_overlap : 64;
+    if (overlap >= win_tokens) overlap = win_tokens / 4;
+    const int32_t step = std::max<int32_t>(1, win_tokens - overlap);
+
+    const llama_token bos_tok = llama_vocab_bos(vocab);
+    const llama_token eos_tok = llama_vocab_eos(vocab) != LLAMA_TOKEN_NULL
+                                    ? llama_vocab_eos(vocab)
+                                    : llama_vocab_sep(vocab);
+
+    struct DetectWindow {
+        size_t slot_idx;
+        size_t text_idx;
+        size_t chunk_start_byte;
+        std::vector<EliTokenOffset> win_offsets;
+    };
+    std::vector<DetectWindow> windows;
+    windows.reserve(active_indices.size());
+
+    std::vector<EliTokenOffset> all_toks;
+    std::vector<EliTokenOffset> chunk_toks;
+
+    for (size_t s = 0; s < active_indices.size(); ++s) {
+        const size_t t_idx = active_indices[s];
+        const char * text = texts[t_idx] ? texts[t_idx] : "";
+        const size_t text_len = text_lens[t_idx];
+        if (text_len == 0) continue;
+
+        if (!eliza_pii_tokenize_with_offsets(vocab, text, text_len, all_toks, out_error)) {
+            return ELIZA_ERR_FFI_FAULT;
+        }
+        if (all_toks.empty()) continue;
+
+        size_t tok_idx = 0;
+        while (tok_idx < all_toks.size()) {
+            const size_t end_idx = std::min<size_t>(all_toks.size(), tok_idx + (size_t) win_tokens);
+
+            size_t chunk_start_byte = 0;
+            const std::vector<EliTokenOffset> * active_chunk = nullptr;
+            if (all_toks.size() <= (size_t) win_tokens) {
+                active_chunk = &all_toks;
+                chunk_start_byte = 0;
+            } else {
+                chunk_start_byte = all_toks[tok_idx].start_byte;
+                size_t chunk_end_byte = all_toks[end_idx - 1].end_byte;
+                eliza_pii_snap_utf8_bounds(text, text_len, chunk_start_byte, chunk_end_byte);
+                if (chunk_start_byte >= chunk_end_byte) {
+                    if (end_idx >= all_toks.size()) break;
+                    tok_idx += (size_t) step;
+                    continue;
+                }
+                if (!eliza_pii_tokenize_with_offsets(
+                        vocab, text + chunk_start_byte, chunk_end_byte - chunk_start_byte,
+                        chunk_toks, out_error)) {
+                    return ELIZA_ERR_FFI_FAULT;
+                }
+                if ((int32_t) chunk_toks.size() > win_tokens) {
+                    chunk_toks.resize((size_t) win_tokens);
+                }
+                active_chunk = &chunk_toks;
+            }
+
+            DetectWindow dw;
+            dw.slot_idx = s;
+            dw.text_idx = t_idx;
+            dw.chunk_start_byte = chunk_start_byte;
+            dw.win_offsets.reserve(active_chunk->size() + 2);
+            if (bos_tok != LLAMA_TOKEN_NULL) {
+                dw.win_offsets.push_back({bos_tok, 0, 0, true});
+            }
+            for (const auto & ct : *active_chunk) {
+                dw.win_offsets.push_back(ct);
+            }
+            if (eos_tok != LLAMA_TOKEN_NULL) {
+                dw.win_offsets.push_back({eos_tok, 0, 0, true});
+            }
+            if (!dw.win_offsets.empty()) {
+                windows.push_back(std::move(dw));
+            }
+
+            if (end_idx >= all_toks.size()) break;
+            tok_idx += (size_t) step;
+        }
+    }
+
+    std::vector<EliDecodedSpan> decoded;
+    std::vector<int32_t> base_offsets;
+    size_t w_idx = 0;
+    while (w_idx < windows.size()) {
+        int32_t total_toks = 0;
+        int32_t n_seqs = 0;
+        size_t w_end = w_idx;
+        base_offsets.clear();
+        while (w_end < windows.size() && n_seqs < ELIZA_PII_MAX_SEQ) {
+            const int32_t wlen = (int32_t) windows[w_end].win_offsets.size();
+            if (n_seqs > 0 && total_toks + wlen > n_ctx) break;
+            base_offsets.push_back(total_toks);
+            total_toks += wlen;
+            ++n_seqs;
+            ++w_end;
+        }
+
+        llama_batch batch = eliza_pii_prepare_batch(ctx->pii_batch, total_toks);
+        int32_t cursor = 0;
+        for (size_t w = w_idx; w < w_end; ++w) {
+            const llama_seq_id sid = (llama_seq_id) (w - w_idx);
+            const auto & offs = windows[w].win_offsets;
+            for (size_t i = 0; i < offs.size(); ++i) {
+                ctx->pii_batch.tokens[(size_t) cursor]  = offs[i].id;
+                ctx->pii_batch.pos[(size_t) cursor]     = (llama_pos) i;
+                ctx->pii_batch.seq_ids[(size_t) cursor] = sid;
+                ctx->pii_batch.logits[(size_t) cursor]  = 1;
+                ++cursor;
+            }
+        }
+
+        const int rc = eliza_pii_run_batch(lctx, batch);
+        if (rc != 0) {
+            eliza_set_error(out_error,
+                "[libelizainference] pii_detect: llama_encode rc=" + std::to_string(rc));
+            return ELIZA_ERR_FFI_FAULT;
+        }
+
+        for (size_t w = w_idx; w < w_end; ++w) {
+            const auto & dw = windows[w];
+            const char * text = texts[dw.text_idx] ? texts[dw.text_idx] : "";
+            const size_t text_len = text_lens[dw.text_idx];
+            if (!eliza_pii_decode_bio_window_direct(
+                    lctx, base_offsets[w - w_idx], n_cls, o_id, labels,
+                    dw.win_offsets, dw.chunk_start_byte, text, text_len,
+                    threshold, recall_first, merge_fragments, decoded, out_error)) {
+                return ELIZA_ERR_FFI_FAULT;
+            }
+
+            auto & dst = out_spans_by_slot[dw.slot_idx];
+            for (auto & sp : decoded) {
+                if (clean_spans) {
+                    eliza_pii_trim_ws(text, sp.start, sp.end);
+                    if (sp.start >= sp.end) continue;
+                    if (sp.is_auth) {
+                        eliza_pii_expand_secret_token(text, text_len, sp.start, sp.end);
+                    } else {
+                        eliza_pii_trim_edge_punct(text, sp.start, sp.end);
+                    }
+                    if (sp.start >= sp.end) continue;
+                }
+                dst.push_back(std::move(sp));
+            }
+        }
+
+        w_idx = w_end;
+    }
+
+    for (auto & sp_vec : out_spans_by_slot) {
+        eliza_pii_deduplicate(sp_vec);
+    }
+    return ELIZA_OK;
+}
+
 static int eliza_pii_detect_text_locked(
+    EliInferenceContext * ctx,
     llama_model * model,
     llama_context * lctx,
     int n_ctx,
@@ -756,122 +1160,14 @@ static int eliza_pii_detect_text_locked(
     }
     if (text_len == 0) return ELIZA_OK;
 
-    const llama_vocab * vocab = llama_model_get_vocab(model);
-    const int n_cls = (int) llama_model_n_cls_out(model);
-    if (n_cls <= 0) {
-        eliza_set_error(out_error, "[libelizainference] pii_detect: model has n_cls_out == 0");
-        return ELIZA_ERR_BUNDLE_INVALID;
-    }
-
-    int o_id = 0;
-    for (int i = 0; i < n_cls; ++i) {
-        const char * lbl = llama_model_cls_label(model, (uint32_t) i);
-        if (lbl && std::strcmp(lbl, "O") == 0) {
-            o_id = i;
-            break;
-        }
-    }
-
-    const float threshold = cfg.threshold > 0.0f ? cfg.threshold : 0.5f;
-    const bool recall_first = cfg.recall_first != 0;
-    const bool merge_fragments = cfg.merge_fragments != 0;
-    const bool clean_spans = cfg.clean_spans != 0;
-
-    int32_t win_tokens = cfg.window_tokens > 0 ? cfg.window_tokens : 480;
-    if (win_tokens + 2 > n_ctx) win_tokens = std::max<int32_t>(16, n_ctx - 2);
-    int32_t overlap = cfg.window_overlap >= 0 ? cfg.window_overlap : 64;
-    if (overlap >= win_tokens) overlap = win_tokens / 4;
-    const int32_t step = std::max<int32_t>(1, win_tokens - overlap);
-
-    std::vector<EliTokenOffset> all_toks;
-    if (!eliza_pii_tokenize_with_offsets(vocab, text, text_len, all_toks, out_error)) {
-        return ELIZA_ERR_FFI_FAULT;
-    }
-    if (all_toks.empty()) return ELIZA_OK;
-
-    const llama_token bos_tok = llama_vocab_bos(vocab);
-    const llama_token eos_tok = llama_vocab_eos(vocab) != LLAMA_TOKEN_NULL
-                                    ? llama_vocab_eos(vocab)
-                                    : llama_vocab_sep(vocab);
-
-    std::vector<int32_t> win_ids;
-    std::vector<EliTokenOffset> win_offsets;
-    std::vector<float> win_logits;
-
-    size_t tok_idx = 0;
-    while (tok_idx < all_toks.size()) {
-        const size_t end_idx = std::min<size_t>(all_toks.size(), tok_idx + (size_t) win_tokens);
-
-        /* Re-tokenize exact chunk slice when multi-window so window 1+ gets
-         * the exact same Metaspace prefix tokenization as standalone chunks. */
-        size_t chunk_start_byte = 0;
-        std::vector<EliTokenOffset> chunk_toks;
-        if (all_toks.size() <= (size_t) win_tokens) {
-            chunk_toks = all_toks;
-            chunk_start_byte = 0;
-        } else {
-            chunk_start_byte = all_toks[tok_idx].start_byte;
-            size_t chunk_end_byte = all_toks[end_idx - 1].end_byte;
-            eliza_pii_snap_utf8_bounds(text, text_len, chunk_start_byte, chunk_end_byte);
-            if (chunk_start_byte >= chunk_end_byte) {
-                if (end_idx >= all_toks.size()) break;
-                tok_idx += (size_t) step;
-                continue;
-            }
-            if (!eliza_pii_tokenize_with_offsets(
-                    vocab, text + chunk_start_byte, chunk_end_byte - chunk_start_byte,
-                    chunk_toks, out_error)) {
-                return ELIZA_ERR_FFI_FAULT;
-            }
-            if ((int32_t) chunk_toks.size() > win_tokens) {
-                chunk_toks.resize((size_t) win_tokens);
-            }
-        }
-
-        win_ids.clear();
-        win_offsets.clear();
-        if (bos_tok != LLAMA_TOKEN_NULL) {
-            win_ids.push_back((int32_t) bos_tok);
-            win_offsets.push_back({bos_tok, 0, 0, true});
-        }
-        for (const auto & ct : chunk_toks) {
-            win_ids.push_back((int32_t) ct.id);
-            win_offsets.push_back(ct);
-        }
-        if (eos_tok != LLAMA_TOKEN_NULL) {
-            win_ids.push_back((int32_t) eos_tok);
-            win_offsets.push_back({eos_tok, 0, 0, true});
-        }
-
-        int out_n_cls = 0;
-        int rc = eliza_pii_eval_token_cls_ids_locked(
-            model, lctx, n_ctx, win_ids.data(), win_ids.size(), win_logits, out_n_cls, out_error);
-        if (rc != ELIZA_OK) return rc;
-
-        auto decoded = eliza_pii_decode_bio_window(
-            model, win_logits.data(), out_n_cls, o_id,
-            win_offsets, chunk_start_byte, text, text_len,
-            threshold, recall_first, merge_fragments);
-
-        for (auto & sp : decoded) {
-            if (clean_spans) {
-                eliza_pii_trim_ws(text, sp.start, sp.end);
-                if (sp.start >= sp.end) continue;
-                if (eliza_pii_is_auth_label(sp.base_label)) {
-                    eliza_pii_expand_secret_token(text, text_len, sp.start, sp.end);
-                } else {
-                    eliza_pii_trim_edge_punct(text, sp.start, sp.end);
-                }
-                if (sp.start >= sp.end) continue;
-            }
-            out_spans.push_back(std::move(sp));
-        }
-
-        if (end_idx >= all_toks.size()) break;
-        tok_idx += (size_t) step;
-    }
-
-    eliza_pii_deduplicate(out_spans);
+    const char * texts[1] = { text };
+    const size_t lens[1] = { text_len };
+    std::vector<size_t> active = { 0 };
+    std::vector<std::vector<EliDecodedSpan>> spans_by_slot;
+    int rc = eliza_pii_detect_batch_locked(
+        ctx, model, lctx, n_ctx, texts, lens, active, cfg, spans_by_slot, out_error);
+    if (rc != ELIZA_OK) return rc;
+    out_spans = std::move(spans_by_slot[0]);
     return ELIZA_OK;
 }
 
@@ -941,11 +1237,17 @@ int eliza_inference_pii_load(
         out_error);
     if (rc != ELIZA_OK) return rc;
 
+    const int det_default_ctx = std::max(512, eliza_int_env_or_default("ELIZA_PII_N_CTX", 512));
+    llama_model * prev_det = ctx->pii_detector_model;
     rc = eliza_pii_load_slot_locked(
-        detector_gguf_path, n_gpu_layers, LLAMA_POOLING_TYPE_NONE, 512,
+        detector_gguf_path, n_gpu_layers, LLAMA_POOLING_TYPE_NONE, det_default_ctx,
         ctx->pii_detector_model, ctx->pii_detector_ctx,
         ctx->pii_detector_path, ctx->pii_detector_gpu_layers, ctx->pii_detector_n_ctx,
         out_error);
+    if (rc == ELIZA_OK && ctx->pii_detector_model != prev_det) {
+        eliza_pii_cache_detector_labels(
+            ctx->pii_detector_model, ctx->pii_detector_labels, ctx->pii_detector_o_id);
+    }
     return rc;
 }
 
@@ -956,6 +1258,10 @@ void eliza_inference_pii_unload(EliInferenceContext * ctx) {
                         ctx->pii_router_path, ctx->pii_router_gpu_layers, ctx->pii_router_n_ctx);
     eliza_pii_free_slot(ctx->pii_detector_model, ctx->pii_detector_ctx,
                         ctx->pii_detector_path, ctx->pii_detector_gpu_layers, ctx->pii_detector_n_ctx);
+    ctx->pii_detector_labels.clear();
+    ctx->pii_detector_labels.shrink_to_fit();
+    ctx->pii_detector_o_id = 0;
+    ctx->pii_batch = {};
 }
 
 int eliza_inference_classify(
@@ -982,7 +1288,7 @@ int eliza_inference_classify(
         std::lock_guard<std::mutex> lock(ctx->pii_mutex);
         if (ctx->pii_router_model && ctx->pii_router_ctx) {
             rc = eliza_pii_route_text_locked(
-                ctx->pii_router_model, ctx->pii_router_ctx, ctx->pii_router_n_ctx,
+                ctx, ctx->pii_router_model, ctx->pii_router_ctx, ctx->pii_router_n_ctx,
                 text, text_len, ctx->pii_router_n_ctx, 0, false, logits, out_error);
         } else {
             rc = ELIZA_ERR_NOT_IMPLEMENTED;
@@ -1044,7 +1350,7 @@ int eliza_inference_pii_route(
     std::lock_guard<std::mutex> lock(ctx->pii_mutex);
     std::vector<float> scores;
     int rc = eliza_pii_route_text_locked(
-        ctx->pii_router_model, ctx->pii_router_ctx, ctx->pii_router_n_ctx,
+        ctx, ctx->pii_router_model, ctx->pii_router_ctx, ctx->pii_router_n_ctx,
         text, text_len, window_tokens, window_overlap, apply_sigmoid != 0,
         scores, out_error);
     if (rc != ELIZA_OK) return rc;
@@ -1074,7 +1380,7 @@ int eliza_inference_pii_route_ids(
     std::lock_guard<std::mutex> lock(ctx->pii_mutex);
     std::vector<float> logits;
     int rc = eliza_pii_eval_rank_ids_locked(
-        ctx->pii_router_model, ctx->pii_router_ctx, ctx->pii_router_n_ctx,
+        ctx, ctx->pii_router_model, ctx->pii_router_ctx, ctx->pii_router_n_ctx,
         token_ids, n_tokens, logits, out_error);
     if (rc != ELIZA_OK) return rc;
 
@@ -1105,7 +1411,7 @@ int eliza_inference_pii_detect_logits(
     std::vector<float> logits;
     int n_cls = 0;
     int rc = eliza_pii_eval_token_cls_ids_locked(
-        ctx->pii_detector_model, ctx->pii_detector_ctx, ctx->pii_detector_n_ctx,
+        ctx, ctx->pii_detector_model, ctx->pii_detector_ctx, ctx->pii_detector_n_ctx,
         token_ids, n_tokens, logits, n_cls, out_error);
     if (rc != ELIZA_OK) return rc;
 
@@ -1138,7 +1444,7 @@ int eliza_inference_pii_detect(
     std::lock_guard<std::mutex> lock(ctx->pii_mutex);
     std::vector<EliDecodedSpan> spans;
     int rc = eliza_pii_detect_text_locked(
-        ctx->pii_detector_model, ctx->pii_detector_ctx, ctx->pii_detector_n_ctx,
+        ctx, ctx->pii_detector_model, ctx->pii_detector_ctx, ctx->pii_detector_n_ctx,
         text ? text : "", text_len, cfg, spans, out_error);
     if (rc != ELIZA_OK) return rc;
 
@@ -1152,6 +1458,75 @@ void eliza_inference_pii_free_spans(eliza_pii_span_t * spans, size_t n_spans) {
         std::free(spans[i].text);
     }
     std::free(spans);
+}
+
+int eliza_inference_pii_detect_batch(
+    EliInferenceContext * ctx,
+    const char * const * texts,
+    const size_t * text_lens,
+    size_t n_texts,
+    const eliza_pii_detect_config_t * config,
+    eliza_pii_span_t *** out_spans_per_text,
+    size_t ** out_n_spans_per_text,
+    char ** out_error) {
+    if (!ctx || !out_spans_per_text || !out_n_spans_per_text || (n_texts > 0 && (!texts || !text_lens))) {
+        eliza_set_error(out_error, "[libelizainference] pii_detect_batch: invalid arguments");
+        return ELIZA_ERR_INVALID_ARG;
+    }
+    *out_spans_per_text = nullptr;
+    *out_n_spans_per_text = nullptr;
+    if (n_texts == 0) return ELIZA_OK;
+
+    eliza_pii_detect_config_t cfg = { 0.5f, 0, 480, 64, 1, 1 };
+    if (config) cfg = *config;
+
+    std::vector<size_t> active(n_texts);
+    for (size_t i = 0; i < n_texts; ++i) active[i] = i;
+
+    std::vector<std::vector<EliDecodedSpan>> spans_by_text;
+    {
+        std::lock_guard<std::mutex> lock(ctx->pii_mutex);
+        int rc = eliza_pii_detect_batch_locked(
+            ctx, ctx->pii_detector_model, ctx->pii_detector_ctx, ctx->pii_detector_n_ctx,
+            texts, text_lens, active, cfg, spans_by_text, out_error);
+        if (rc != ELIZA_OK) return rc;
+    }
+
+    eliza_pii_span_t ** arr = (eliza_pii_span_t **) std::calloc(n_texts, sizeof(eliza_pii_span_t *));
+    size_t * counts = (size_t *) std::calloc(n_texts, sizeof(size_t));
+    if (!arr || !counts) {
+        std::free(arr);
+        std::free(counts);
+        eliza_set_error(out_error, "[libelizainference] pii_detect_batch: OOM");
+        return ELIZA_ERR_OOM;
+    }
+
+    for (size_t i = 0; i < n_texts; ++i) {
+        const char * safe_text = texts[i] ? texts[i] : "";
+        int rc = eliza_pii_export_spans(safe_text, spans_by_text[i], &arr[i], &counts[i], out_error);
+        if (rc != ELIZA_OK) {
+            eliza_inference_pii_free_batch_spans(arr, counts, n_texts);
+            return rc;
+        }
+    }
+
+    *out_spans_per_text = arr;
+    *out_n_spans_per_text = counts;
+    return ELIZA_OK;
+}
+
+void eliza_inference_pii_free_batch_spans(
+    eliza_pii_span_t ** spans_per_text,
+    size_t * n_spans_per_text,
+    size_t n_texts) {
+    if (spans_per_text) {
+        for (size_t i = 0; i < n_texts; ++i) {
+            const size_t n = n_spans_per_text ? n_spans_per_text[i] : 0;
+            eliza_inference_pii_free_spans(spans_per_text[i], n);
+        }
+        std::free(spans_per_text);
+    }
+    std::free(n_spans_per_text);
 }
 
 int eliza_inference_pii_scan(
@@ -1191,7 +1566,7 @@ int eliza_inference_pii_scan(
     } else if (has_router && !cfg.force_detect && cfg.route_threshold > 0.0f) {
         std::vector<float> probs;
         int rc = eliza_pii_route_text_locked(
-            ctx->pii_router_model, ctx->pii_router_ctx, ctx->pii_router_n_ctx,
+            ctx, ctx->pii_router_model, ctx->pii_router_ctx, ctx->pii_router_n_ctx,
             safe_text, text_len, cfg.route_window_tokens, cfg.route_window_overlap,
             true, probs, out_error);
         if (rc != ELIZA_OK) return rc;
@@ -1224,7 +1599,7 @@ int eliza_inference_pii_scan(
     out_result->routed_to_detector = 1;
     std::vector<EliDecodedSpan> spans;
     int rc = eliza_pii_detect_text_locked(
-        ctx->pii_detector_model, ctx->pii_detector_ctx, ctx->pii_detector_n_ctx,
+        ctx, ctx->pii_detector_model, ctx->pii_detector_ctx, ctx->pii_detector_n_ctx,
         safe_text, text_len, cfg.detect, spans, out_error);
     if (rc != ELIZA_OK) {
         eliza_inference_pii_free_scan_result(out_result);
@@ -1246,6 +1621,134 @@ void eliza_inference_pii_free_scan_result(eliza_pii_scan_result_t * result) {
     eliza_inference_pii_free_spans(result->spans, result->n_spans);
     result->spans = nullptr;
     result->n_spans = 0;
+}
+
+int eliza_inference_pii_scan_batch(
+    EliInferenceContext * ctx,
+    const char * const * texts,
+    const size_t * text_lens,
+    size_t n_texts,
+    const eliza_pii_scan_config_t * config,
+    eliza_pii_scan_result_t ** out_results,
+    char ** out_error) {
+    if (!ctx || !out_results || (n_texts > 0 && (!texts || !text_lens))) {
+        eliza_set_error(out_error, "[libelizainference] pii_scan_batch: invalid arguments");
+        return ELIZA_ERR_INVALID_ARG;
+    }
+    *out_results = nullptr;
+    if (n_texts == 0) return ELIZA_OK;
+
+    eliza_pii_scan_config_t cfg = {};
+    cfg.route_threshold      = 0.5f;
+    cfg.route_window_tokens  = 128;
+    cfg.route_window_overlap = 32;
+    cfg.bypass_non_latin     = 1;
+    cfg.force_detect         = 0;
+    cfg.detect               = { 0.5f, 0, 480, 64, 1, 1 };
+    if (config) cfg = *config;
+
+    eliza_pii_scan_result_t * results =
+        (eliza_pii_scan_result_t *) std::calloc(n_texts, sizeof(eliza_pii_scan_result_t));
+    if (!results) {
+        eliza_set_error(out_error, "[libelizainference] pii_scan_batch: OOM");
+        return ELIZA_ERR_OOM;
+    }
+
+    std::lock_guard<std::mutex> lock(ctx->pii_mutex);
+
+    const bool has_router = (ctx->pii_router_model != nullptr && ctx->pii_router_ctx != nullptr);
+    const bool has_detector = (ctx->pii_detector_model != nullptr && ctx->pii_detector_ctx != nullptr);
+    const bool use_router = has_router && !cfg.force_detect && cfg.route_threshold > 0.0f;
+
+    std::vector<size_t> to_route;
+    std::vector<size_t> to_detect;
+    to_route.reserve(n_texts);
+    to_detect.reserve(n_texts);
+
+    for (size_t i = 0; i < n_texts; ++i) {
+        const char * safe_text = texts[i] ? texts[i] : "";
+        const size_t len = text_lens[i];
+        if (len == 0) continue;
+
+        const bool non_latin = cfg.bypass_non_latin && eliza_pii_has_non_latin_script(safe_text, len);
+        if (use_router && non_latin) {
+            results[i].bypassed_non_latin = 1;
+            if (has_detector) to_detect.push_back(i);
+        } else if (use_router) {
+            to_route.push_back(i);
+        } else {
+            if (has_detector) to_detect.push_back(i);
+        }
+    }
+
+    if (!to_route.empty()) {
+        std::vector<std::vector<float>> scores_by_slot;
+        int rc = eliza_pii_route_batch_locked(
+            ctx, ctx->pii_router_model, ctx->pii_router_ctx, ctx->pii_router_n_ctx,
+            texts, text_lens, to_route,
+            cfg.route_window_tokens, cfg.route_window_overlap, true,
+            scores_by_slot, out_error);
+        if (rc != ELIZA_OK) {
+            eliza_inference_pii_free_scan_results(results, n_texts);
+            return rc;
+        }
+        for (size_t s = 0; s < to_route.size(); ++s) {
+            const size_t idx = to_route[s];
+            const auto & probs = scores_by_slot[s];
+            if (!probs.empty()) {
+                results[idx].route_scores = (float *) std::malloc(probs.size() * sizeof(float));
+                if (!results[idx].route_scores) {
+                    eliza_inference_pii_free_scan_results(results, n_texts);
+                    eliza_set_error(out_error, "[libelizainference] pii_scan_batch: OOM");
+                    return ELIZA_ERR_OOM;
+                }
+                std::memcpy(results[idx].route_scores, probs.data(), probs.size() * sizeof(float));
+                results[idx].n_route_scores = probs.size();
+            }
+            float max_prob = 0.0f;
+            for (float p : probs) if (p > max_prob) max_prob = p;
+            if (max_prob >= cfg.route_threshold && has_detector) {
+                to_detect.push_back(idx);
+            }
+        }
+    }
+
+    if (!to_detect.empty() && has_detector) {
+        std::sort(to_detect.begin(), to_detect.end());
+        std::vector<std::vector<EliDecodedSpan>> spans_by_slot;
+        int rc = eliza_pii_detect_batch_locked(
+            ctx, ctx->pii_detector_model, ctx->pii_detector_ctx, ctx->pii_detector_n_ctx,
+            texts, text_lens, to_detect, cfg.detect, spans_by_slot, out_error);
+        if (rc != ELIZA_OK) {
+            eliza_inference_pii_free_scan_results(results, n_texts);
+            return rc;
+        }
+        for (size_t s = 0; s < to_detect.size(); ++s) {
+            const size_t idx = to_detect[s];
+            results[idx].routed_to_detector = 1;
+            const char * safe_text = texts[idx] ? texts[idx] : "";
+            rc = eliza_pii_export_spans(
+                safe_text, spans_by_slot[s],
+                &results[idx].spans, &results[idx].n_spans, out_error);
+            if (rc != ELIZA_OK) {
+                eliza_inference_pii_free_scan_results(results, n_texts);
+                return rc;
+            }
+        }
+    }
+
+    *out_results = results;
+    return ELIZA_OK;
+}
+
+void eliza_inference_pii_free_scan_results(
+    eliza_pii_scan_result_t * results,
+    size_t n_results) {
+    if (!results) return;
+    for (size_t i = 0; i < n_results; ++i) {
+        eliza_inference_pii_free_scan_result(&results[i]);
+    }
+    std::free(results);
 }
 
 } // extern "C"

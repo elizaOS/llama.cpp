@@ -1,10 +1,12 @@
 /* eliza-inference-host — Lightweight Unix Domain Socket host daemon for
- * libelizainference ABI v22 (local PII routing & NER, plus future local ops).
+ * libelizainference ABI v22/v23 (local PII routing & NER, plus future local ops).
  *
  * Wire protocol (matching packages/os/src/inference/socket.vibe):
  *   - Stream Unix domain socket (`--socket /abs/path.sock`, mode 0600)
+ *   - Persistent keep-alive connections: loops length-prefixed frames until
+ *     client EOF or idle timeout (100% backward-compatible with 1-shot clients)
  *   - Each frame: 4-byte big-endian uint32 payload length + UTF-8 JSON body
- *   - Max frame size for PII ops: 1,048,576 bytes (1 MiB)
+ *   - Max frame size for PII ops: 4,194,304 bytes (4 MiB)
  *   - Ops:
  *     * "warmPii": { op, file, sha256?, routerFile?, routerSha256? }
  *       -> { ok: true }
@@ -14,6 +16,10 @@
  *                    routeThreshold?, nerThreshold?, mode?: "recall_first"|"argmax" }
  *       -> { ok: true, routed: bool, routeScores?: [f32...],
  *            spans: [{ kind, value, startByte, endByte, score }] }
+ *     * "scanPiiBatch": { op, file, sha256?, routerFile?, routerSha256?, texts: [str...],
+ *                         routeThreshold?, nerThreshold?, mode?: "recall_first"|"argmax" }
+ *       -> { ok: true, results: [{ routed: bool, routeScores?: [f32...],
+ *            spans: [{ kind, value, startByte, endByte, score }] }] }
  */
 
 #include "eliza-inference-ffi.h"
@@ -25,8 +31,10 @@ extern "C" {
 #include <nlohmann/json.hpp>
 
 #include <arpa/inet.h>
+#include <atomic>
 #include <cctype>
 #include <cerrno>
+#include <chrono>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
@@ -34,12 +42,15 @@ extern "C" {
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
+#include <mutex>
+#include <poll.h>
 #include <sstream>
 #include <string>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/un.h>
+#include <thread>
 #include <unistd.h>
 #include <unordered_map>
 #include <vector>
@@ -48,8 +59,11 @@ namespace {
 
 using json = nlohmann::json;
 
-static constexpr uint32_t MAX_FRAME_BYTES = 1048576u; /* 1 MiB */
+static constexpr uint32_t MAX_FRAME_BYTES = 4194304u; /* 4 MiB */
+static constexpr size_t MAX_BATCH_TEXTS = 1024u;
 static constexpr int CLIENT_IO_TIMEOUT_SEC = 5;
+static constexpr int CLIENT_IDLE_TIMEOUT_MS = 30000;
+static constexpr int MAX_CONCURRENT_CLIENTS = 16;
 
 static volatile std::sig_atomic_t g_stop = 0;
 
@@ -100,6 +114,28 @@ static bool send_frame(int fd, const json & obj) {
     }
 }
 
+/* Wait for next frame header on a keep-alive connection with periodic wakeups
+ * so SIGINT/SIGTERM shuts down cleanly without blocking for 30s. */
+static bool wait_for_next_frame(int fd) {
+    int waited_ms = 0;
+    while (!g_stop && waited_ms < CLIENT_IDLE_TIMEOUT_MS) {
+        struct pollfd pfd = {};
+        pfd.fd = fd;
+        pfd.events = POLLIN;
+        const int slice_ms = std::min(500, CLIENT_IDLE_TIMEOUT_MS - waited_ms);
+        const int pr = ::poll(&pfd, 1, slice_ms);
+        if (pr > 0) {
+            return (pfd.revents & (POLLIN | POLLHUP | POLLERR)) != 0;
+        }
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        waited_ms += slice_ms;
+    }
+    return false;
+}
+
 static json make_err(const char * code, const std::string & msg) {
     return json{{"ok", false}, {"code", code}, {"error", msg}};
 }
@@ -146,6 +182,7 @@ struct ShaCacheEntry {
     std::string sha256;
 };
 
+static std::mutex g_sha_cache_mutex;
 static std::unordered_map<std::string, ShaCacheEntry> g_sha_cache;
 
 static bool verify_sha256_if_set(const std::string & canon_path, const std::string & expected_hex, std::string & err) {
@@ -175,20 +212,23 @@ static bool verify_sha256_if_set(const std::string & canon_path, const std::stri
     const int64_t cnsec = static_cast<int64_t>(st.st_ctim.tv_nsec);
 #endif
 
-    auto it = g_sha_cache.find(canon_path);
-    if (it != g_sha_cache.end() &&
-        it->second.dev == fdev &&
-        it->second.ino == fino &&
-        it->second.size == fsize &&
-        it->second.mtime_sec == msec &&
-        it->second.mtime_nsec == mnsec &&
-        it->second.ctime_sec == csec &&
-        it->second.ctime_nsec == cnsec) {
-        if (it->second.sha256 != want) {
-            err = "sha256 mismatch for " + canon_path + ": got " + it->second.sha256 + ", expected " + want;
-            return false;
+    {
+        std::lock_guard<std::mutex> lock(g_sha_cache_mutex);
+        auto it = g_sha_cache.find(canon_path);
+        if (it != g_sha_cache.end() &&
+            it->second.dev == fdev &&
+            it->second.ino == fino &&
+            it->second.size == fsize &&
+            it->second.mtime_sec == msec &&
+            it->second.mtime_nsec == mnsec &&
+            it->second.ctime_sec == csec &&
+            it->second.ctime_nsec == cnsec) {
+            if (it->second.sha256 != want) {
+                err = "sha256 mismatch for " + canon_path + ": got " + it->second.sha256 + ", expected " + want;
+                return false;
+            }
+            return true;
         }
-        return true;
     }
 
     std::ifstream f(canon_path, std::ios::binary);
@@ -219,12 +259,61 @@ static bool verify_sha256_if_set(const std::string & canon_path, const std::stri
         oss << std::setw(2) << static_cast<int>(digest[i]);
     }
     const std::string actual = oss.str();
-    g_sha_cache[canon_path] = ShaCacheEntry{fdev, fino, fsize, msec, mnsec, csec, cnsec, actual};
+    {
+        std::lock_guard<std::mutex> lock(g_sha_cache_mutex);
+        g_sha_cache[canon_path] = ShaCacheEntry{fdev, fino, fsize, msec, mnsec, csec, cnsec, actual};
+    }
     if (actual != want) {
         err = "sha256 mismatch for " + canon_path + ": got " + actual + ", expected " + want;
         return false;
     }
     return true;
+}
+
+static json serialize_scan_result(const eliza_pii_scan_result_t & res) {
+    json spans = json::array();
+    for (size_t i = 0; i < res.n_spans; ++i) {
+        const auto & s = res.spans[i];
+        spans.push_back(json{
+            {"kind", s.label ? s.label : ""},
+            {"value", s.text ? s.text : ""},
+            {"startByte", s.start_byte},
+            {"endByte", s.end_byte},
+            {"score", s.score},
+        });
+    }
+    json item{
+        {"routed", res.routed_to_detector != 0},
+        {"spans", std::move(spans)},
+    };
+    if (res.route_scores && res.n_route_scores > 0) {
+        json scores = json::array();
+        for (size_t i = 0; i < res.n_route_scores; ++i) {
+            scores.push_back(res.route_scores[i]);
+        }
+        item["routeScores"] = std::move(scores);
+    }
+    return item;
+}
+
+static eliza_pii_scan_config_t parse_scan_config(const json & req, bool has_router) {
+    const float ner_threshold = req.value("nerThreshold", 0.35f);
+    const std::string mode = req.value("mode", std::string("recall_first"));
+    const float route_threshold = has_router ? req.value("routeThreshold", 0.35f) : 0.0f;
+
+    eliza_pii_scan_config_t cfg = {};
+    cfg.route_threshold      = route_threshold;
+    cfg.route_window_tokens  = 128;
+    cfg.route_window_overlap = 32;
+    cfg.bypass_non_latin     = 1;
+    cfg.force_detect         = has_router ? 0 : 1;
+    cfg.detect.threshold       = ner_threshold;
+    cfg.detect.recall_first    = (mode == "argmax") ? 0 : 1;
+    cfg.detect.window_tokens   = 480;
+    cfg.detect.window_overlap  = 64;
+    cfg.detect.merge_fragments = 1;
+    cfg.detect.clean_spans     = 1;
+    return cfg;
 }
 
 static json handle_request(
@@ -240,7 +329,7 @@ static json handle_request(
         eliza_inference_pii_unload(ctx);
         return json{{"ok", true}};
     }
-    if (op != "warmPii" && op != "scanPii") {
+    if (op != "warmPii" && op != "scanPii" && op != "scanPiiBatch") {
         return make_err("OP_REFUSED", "unsupported op: " + op);
     }
 
@@ -283,64 +372,112 @@ static json handle_request(
         return json{{"ok", true}};
     }
 
-    /* op == "scanPii" */
-    if (!req.contains("text") || !req["text"].is_string()) {
-        return make_err("FAILED", "scanPii requires string field 'text'");
-    }
-    const std::string text = req["text"].get<std::string>();
-    const float ner_threshold = req.value("nerThreshold", 0.35f);
-    const std::string mode = req.value("mode", std::string("recall_first"));
     const bool has_router = !canon_router_file.empty();
-    const float route_threshold = has_router ? req.value("routeThreshold", 0.35f) : 0.0f;
+    const eliza_pii_scan_config_t cfg = parse_scan_config(req, has_router);
 
-    eliza_pii_scan_config_t cfg = {};
-    cfg.route_threshold      = route_threshold;
-    cfg.route_window_tokens  = 128;
-    cfg.route_window_overlap = 32;
-    cfg.bypass_non_latin     = 1;
-    cfg.force_detect         = has_router ? 0 : 1;
-    cfg.detect.threshold       = ner_threshold;
-    cfg.detect.recall_first    = (mode == "argmax") ? 0 : 1;
-    cfg.detect.window_tokens   = 480;
-    cfg.detect.window_overlap  = 64;
-    cfg.detect.merge_fragments = 1;
-    cfg.detect.clean_spans     = 1;
+    if (op == "scanPii") {
+        if (!req.contains("text") || !req["text"].is_string()) {
+            return make_err("FAILED", "scanPii requires string field 'text'");
+        }
+        const std::string text = req["text"].get<std::string>();
+        eliza_pii_scan_result_t res = {};
+        rc = eliza_inference_pii_scan(ctx, text.data(), text.size(), &cfg, &res, &ffi_err);
+        if (rc != ELIZA_OK) {
+            std::string msg = ffi_err ? ffi_err : ("eliza_inference_pii_scan rc=" + std::to_string(rc));
+            eliza_inference_free_string(ffi_err);
+            return make_err("FAILED", msg);
+        }
+        json out = serialize_scan_result(res);
+        out["ok"] = true;
+        eliza_inference_pii_free_scan_result(&res);
+        return out;
+    }
 
-    eliza_pii_scan_result_t res = {};
-    rc = eliza_inference_pii_scan(ctx, text.data(), text.size(), &cfg, &res, &ffi_err);
+    /* op == "scanPiiBatch" */
+    if (!req.contains("texts") || !req["texts"].is_array()) {
+        return make_err("FAILED", "scanPiiBatch requires array field 'texts'");
+    }
+    const auto & arr = req["texts"];
+    if (arr.size() > MAX_BATCH_TEXTS) {
+        return make_err("FAILED", "scanPiiBatch texts length exceeds limit (" + std::to_string(MAX_BATCH_TEXTS) + ")");
+    }
+    if (arr.empty()) {
+        return json{{"ok", true}, {"results", json::array()}};
+    }
+
+    std::vector<std::string> owned_texts;
+    owned_texts.reserve(arr.size());
+    std::vector<const char *> ptrs;
+    std::vector<size_t> lens;
+    ptrs.reserve(arr.size());
+    lens.reserve(arr.size());
+
+    for (size_t i = 0; i < arr.size(); ++i) {
+        if (!arr[i].is_string()) {
+            return make_err("FAILED", "scanPiiBatch texts[" + std::to_string(i) + "] must be a string");
+        }
+        owned_texts.push_back(arr[i].get<std::string>());
+        ptrs.push_back(owned_texts.back().data());
+        lens.push_back(owned_texts.back().size());
+    }
+
+    eliza_pii_scan_result_t * batch_res = nullptr;
+    rc = eliza_inference_pii_scan_batch(
+        ctx, ptrs.data(), lens.data(), owned_texts.size(), &cfg, &batch_res, &ffi_err);
     if (rc != ELIZA_OK) {
-        std::string msg = ffi_err ? ffi_err : ("eliza_inference_pii_scan rc=" + std::to_string(rc));
+        std::string msg = ffi_err ? ffi_err : ("eliza_inference_pii_scan_batch rc=" + std::to_string(rc));
         eliza_inference_free_string(ffi_err);
         return make_err("FAILED", msg);
     }
 
-    json spans = json::array();
-    for (size_t i = 0; i < res.n_spans; ++i) {
-        const auto & s = res.spans[i];
-        spans.push_back(json{
-            {"kind", s.label ? s.label : ""},
-            {"value", s.text ? s.text : ""},
-            {"startByte", s.start_byte},
-            {"endByte", s.end_byte},
-            {"score", s.score},
-        });
+    json results = json::array();
+    for (size_t i = 0; i < owned_texts.size(); ++i) {
+        results.push_back(serialize_scan_result(batch_res[i]));
     }
+    eliza_inference_pii_free_scan_results(batch_res, owned_texts.size());
+    return json{{"ok", true}, {"results", std::move(results)}};
+}
 
-    json out{
-        {"ok", true},
-        {"routed", res.routed_to_detector != 0},
-        {"spans", std::move(spans)},
-    };
-    if (res.route_scores && res.n_route_scores > 0) {
-        json scores = json::array();
-        for (size_t i = 0; i < res.n_route_scores; ++i) {
-            scores.push_back(res.route_scores[i]);
+static void serve_client(
+    int cli,
+    EliInferenceContext * ctx,
+    const std::string & allowed_dir,
+    int32_t n_gpu_layers,
+    std::atomic<int> & active_clients) {
+    struct timeval tv = {};
+    tv.tv_sec = CLIENT_IO_TIMEOUT_SEC;
+    tv.tv_usec = 0;
+    ::setsockopt(cli, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    ::setsockopt(cli, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+    while (!g_stop) {
+        if (!wait_for_next_frame(cli)) break;
+
+        uint32_t len_be = 0;
+        if (!read_exact(cli, &len_be, 4)) break;
+
+        const uint32_t len = ntohl(len_be);
+        if (len == 0 || len > MAX_FRAME_BYTES) {
+            send_frame(cli, make_err("FRAME_TOO_LARGE",
+                "frame length " + std::to_string(len) + " exceeds limit"));
+            break;
         }
-        out["routeScores"] = std::move(scores);
+
+        std::string payload(len, '\0');
+        if (!read_exact(cli, payload.data(), len)) break;
+
+        json reply;
+        try {
+            json req = json::parse(payload);
+            reply = handle_request(ctx, req, allowed_dir, n_gpu_layers);
+        } catch (const std::exception & ex) {
+            reply = make_err("FAILED", std::string("invalid JSON: ") + ex.what());
+        }
+        if (!send_frame(cli, reply)) break;
     }
 
-    eliza_inference_pii_free_scan_result(&res);
-    return out;
+    ::close(cli);
+    active_clients.fetch_sub(1, std::memory_order_release);
 }
 
 } // namespace
@@ -433,41 +570,32 @@ int main(int argc, char ** argv) {
     std::fprintf(stderr, "[eliza-inference-host] listening on %s (ABI v%s)\n",
                  socket_path.c_str(), eliza_inference_abi_version());
 
+    std::atomic<int> active_clients{0};
     while (!g_stop) {
         int cli = ::accept(srv, nullptr, nullptr);
         if (cli < 0) continue;
 
-        struct timeval tv = {};
-        tv.tv_sec = CLIENT_IO_TIMEOUT_SEC;
-        tv.tv_usec = 0;
-        ::setsockopt(cli, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-        ::setsockopt(cli, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-
-        uint32_t len_be = 0;
-        if (read_exact(cli, &len_be, 4)) {
-            const uint32_t len = ntohl(len_be);
-            if (len == 0 || len > MAX_FRAME_BYTES) {
-                send_frame(cli, make_err("FRAME_TOO_LARGE",
-                    "frame length " + std::to_string(len) + " exceeds limit"));
-            } else {
-                std::string payload(len, '\0');
-                if (read_exact(cli, payload.data(), len)) {
-                    json reply;
-                    try {
-                        json req = json::parse(payload);
-                        reply = handle_request(ctx, req, allowed_dir, n_gpu_layers);
-                    } catch (const std::exception & ex) {
-                        reply = make_err("FAILED", std::string("invalid JSON: ") + ex.what());
-                    }
-                    send_frame(cli, reply);
-                }
-            }
+        const int cur = active_clients.fetch_add(1, std::memory_order_acq_rel);
+        if (cur >= MAX_CONCURRENT_CLIENTS) {
+            active_clients.fetch_sub(1, std::memory_order_release);
+            send_frame(cli, make_err("BUSY", "too many concurrent clients"));
+            ::close(cli);
+            continue;
         }
-        ::close(cli);
+
+        std::thread([cli, ctx, allowed_dir, n_gpu_layers, &active_clients]() {
+            serve_client(cli, ctx, allowed_dir, n_gpu_layers, active_clients);
+        }).detach();
     }
 
     ::close(srv);
     ::unlink(socket_path.c_str());
+
+    /* Wait briefly for active client threads to finish before destroying ctx. */
+    for (int i = 0; i < 40 && active_clients.load(std::memory_order_acquire) > 0; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+
     eliza_inference_destroy(ctx);
     return 0;
 }
