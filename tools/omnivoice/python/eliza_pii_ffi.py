@@ -216,6 +216,44 @@ class ElizaPiiBridge:
         lib.eliza_inference_pii_free_scan_result.argtypes = [ctypes.POINTER(ElizaPiiScanResultC)]
         lib.eliza_inference_pii_free_scan_result.restype = None
 
+        if hasattr(lib, "eliza_inference_pii_detect_batch"):
+            lib.eliza_inference_pii_detect_batch.argtypes = [
+                ctypes.c_void_p,
+                ctypes.POINTER(ctypes.c_char_p),
+                ctypes.POINTER(ctypes.c_size_t),
+                ctypes.c_size_t,
+                ctypes.POINTER(ElizaPiiDetectConfig),
+                ctypes.POINTER(ctypes.POINTER(ctypes.POINTER(ElizaPiiSpanC))),
+                ctypes.POINTER(ctypes.POINTER(ctypes.c_size_t)),
+                ctypes.POINTER(ctypes.c_char_p),
+            ]
+            lib.eliza_inference_pii_detect_batch.restype = ctypes.c_int
+
+            lib.eliza_inference_pii_free_batch_spans.argtypes = [
+                ctypes.POINTER(ctypes.POINTER(ElizaPiiSpanC)),
+                ctypes.POINTER(ctypes.c_size_t),
+                ctypes.c_size_t,
+            ]
+            lib.eliza_inference_pii_free_batch_spans.restype = None
+
+        if hasattr(lib, "eliza_inference_pii_scan_batch"):
+            lib.eliza_inference_pii_scan_batch.argtypes = [
+                ctypes.c_void_p,
+                ctypes.POINTER(ctypes.c_char_p),
+                ctypes.POINTER(ctypes.c_size_t),
+                ctypes.c_size_t,
+                ctypes.POINTER(ElizaPiiScanConfig),
+                ctypes.POINTER(ctypes.POINTER(ElizaPiiScanResultC)),
+                ctypes.POINTER(ctypes.c_char_p),
+            ]
+            lib.eliza_inference_pii_scan_batch.restype = ctypes.c_int
+
+            lib.eliza_inference_pii_free_scan_results.argtypes = [
+                ctypes.POINTER(ElizaPiiScanResultC),
+                ctypes.c_size_t,
+            ]
+            lib.eliza_inference_pii_free_scan_results.restype = None
+
     def _take_err(self, err: ctypes.c_char_p) -> str:
         if not err.value:
             return ""
@@ -416,3 +454,134 @@ class ElizaPiiBridge:
             )
         finally:
             self.lib.eliza_inference_pii_free_scan_result(ctypes.byref(res))
+
+    def detect_batch(
+        self,
+        texts: Sequence[str],
+        *,
+        threshold: float = 0.5,
+        recall_first: bool = False,
+        window_tokens: int = 480,
+        window_overlap: int = 64,
+        merge_fragments: bool = True,
+        clean_spans: bool = True,
+    ) -> list[list[PiiSpan]]:
+        n = len(texts)
+        if n == 0:
+            return []
+        encoded = [t.encode("utf-8") for t in texts]
+        c_texts = (ctypes.c_char_p * n)(*encoded)
+        c_lens = (ctypes.c_size_t * n)(*[len(b) for b in encoded])
+        cfg = ElizaPiiDetectConfig(
+            threshold=threshold,
+            recall_first=1 if recall_first else 0,
+            window_tokens=window_tokens,
+            window_overlap=window_overlap,
+            merge_fragments=1 if merge_fragments else 0,
+            clean_spans=1 if clean_spans else 0,
+        )
+        spans_per_text = ctypes.POINTER(ctypes.POINTER(ElizaPiiSpanC))()
+        n_spans_per_text = ctypes.POINTER(ctypes.c_size_t)()
+        err = ctypes.c_char_p()
+        rc = self.lib.eliza_inference_pii_detect_batch(
+            self._ctx,
+            c_texts,
+            c_lens,
+            n,
+            ctypes.byref(cfg),
+            ctypes.byref(spans_per_text),
+            ctypes.byref(n_spans_per_text),
+            ctypes.byref(err),
+        )
+        if rc != ELIZA_OK:
+            raise RuntimeError(f"eliza_inference_pii_detect_batch rc={rc}: {self._take_err(err)}")
+        try:
+            out: list[list[PiiSpan]] = []
+            for idx in range(n):
+                cnt = int(n_spans_per_text[idx])
+                arr = spans_per_text[idx]
+                raw = []
+                for j in range(cnt):
+                    s = arr[j]
+                    raw.append((
+                        int(s.start_byte),
+                        int(s.end_byte),
+                        float(s.score),
+                        int(s.label_id),
+                        s.label.decode("utf-8") if s.label else "",
+                        s.text.decode("utf-8", errors="replace") if s.text else "",
+                    ))
+                out.append(_byte_to_char_offsets(texts[idx], raw))
+            return out
+        finally:
+            self.lib.eliza_inference_pii_free_batch_spans(spans_per_text, n_spans_per_text, n)
+
+    def scan_batch(
+        self,
+        texts: Sequence[str],
+        *,
+        route_threshold: float = 0.5,
+        route_window_tokens: int = 128,
+        route_window_overlap: int = 32,
+        bypass_non_latin: bool = True,
+        force_detect: bool = False,
+        threshold: float = 0.5,
+        recall_first: bool = False,
+        window_tokens: int = 480,
+        window_overlap: int = 64,
+        merge_fragments: bool = True,
+        clean_spans: bool = True,
+    ) -> list[PiiScanResult]:
+        n = len(texts)
+        if n == 0:
+            return []
+        encoded = [t.encode("utf-8") for t in texts]
+        c_texts = (ctypes.c_char_p * n)(*encoded)
+        c_lens = (ctypes.c_size_t * n)(*[len(b) for b in encoded])
+        cfg = ElizaPiiScanConfig(
+            route_threshold=route_threshold,
+            route_window_tokens=route_window_tokens,
+            route_window_overlap=route_window_overlap,
+            bypass_non_latin=1 if bypass_non_latin else 0,
+            force_detect=1 if force_detect else 0,
+            detect=ElizaPiiDetectConfig(
+                threshold=threshold,
+                recall_first=1 if recall_first else 0,
+                window_tokens=window_tokens,
+                window_overlap=window_overlap,
+                merge_fragments=1 if merge_fragments else 0,
+                clean_spans=1 if clean_spans else 0,
+            ),
+        )
+        res_ptr = ctypes.POINTER(ElizaPiiScanResultC)()
+        err = ctypes.c_char_p()
+        rc = self.lib.eliza_inference_pii_scan_batch(
+            self._ctx, c_texts, c_lens, n, ctypes.byref(cfg), ctypes.byref(res_ptr), ctypes.byref(err)
+        )
+        if rc != ELIZA_OK:
+            raise RuntimeError(f"eliza_inference_pii_scan_batch rc={rc}: {self._take_err(err)}")
+        try:
+            out: list[PiiScanResult] = []
+            for idx in range(n):
+                res = res_ptr[idx]
+                r_scores = [float(res.route_scores[i]) for i in range(res.n_route_scores)] if res.route_scores else []
+                raw = []
+                for j in range(res.n_spans):
+                    s = res.spans[j]
+                    raw.append((
+                        int(s.start_byte),
+                        int(s.end_byte),
+                        float(s.score),
+                        int(s.label_id),
+                        s.label.decode("utf-8") if s.label else "",
+                        s.text.decode("utf-8", errors="replace") if s.text else "",
+                    ))
+                out.append(PiiScanResult(
+                    routed_to_detector=bool(res.routed_to_detector),
+                    bypassed_non_latin=bool(res.bypassed_non_latin),
+                    route_scores=r_scores,
+                    spans=_byte_to_char_offsets(texts[idx], raw),
+                ))
+            return out
+        finally:
+            self.lib.eliza_inference_pii_free_scan_results(res_ptr, n)

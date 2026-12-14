@@ -168,7 +168,7 @@ def main() -> None:
     golden = json.loads(args.golden.read_text(encoding="utf-8"))
     bridge = ElizaPiiBridge(args.dylib)
     print(f"Loaded {args.dylib} | ABI v{bridge.abi_version} | pii_supported={bridge.pii_supported}")
-    assert bridge.abi_version == "22", f"expected ABI 22, got {bridge.abi_version}"
+    assert int(bridge.abi_version) >= 22, f"expected ABI >= 22, got {bridge.abi_version}"
     assert bridge.pii_supported
 
     results = {"abi_version": bridge.abi_version, "router": [], "detector": [], "scan_smoke": {}}
@@ -234,6 +234,42 @@ def main() -> None:
         assert bridge.detect("", threshold=0.35, recall_first=True) == []
         assert bridge.detect("🚀🔥🎉", threshold=0.35, recall_first=True) == []
         print("Emoji / ZWJ / combining / literal-<0xF0> UTF-8 byte-offset regression tests PASSED!")
+
+        # ABI v23 batch parity test: detect_batch and scan_batch must match single-text calls 1:1
+        batch_inputs = [
+            "",
+            "🚀 " + base,
+            "Clean technical question about TypeScript generics.",
+            "佐藤花子 lives in 東京 and uses email hana@example.jp.",
+            golden["cases"][0]["text"],
+            golden["cases"][3]["text"],  # >512 tokens multi-window case
+        ]
+        single_det = [bridge.detect(t, threshold=0.35, recall_first=True) for t in batch_inputs]
+        batched_det = bridge.detect_batch(batch_inputs, threshold=0.35, recall_first=True)
+        assert len(batched_det) == len(single_det)
+        for idx, (s_spans, b_spans) in enumerate(zip(single_det, batched_det)):
+            s_key = [(x.start_byte, x.end_byte, x.label, x.text) for x in s_spans]
+            b_key = [(x.start_byte, x.end_byte, x.label, x.text) for x in b_spans]
+            assert b_key == s_key, f"detect_batch mismatch at {idx}: batch={b_key} vs single={s_key}"
+
+        single_scan = [
+            bridge.scan(t, route_threshold=0.5, bypass_non_latin=True, threshold=0.25, recall_first=True)
+            for t in batch_inputs
+        ]
+        batched_scan = bridge.scan_batch(
+            batch_inputs, route_threshold=0.5, bypass_non_latin=True, threshold=0.25, recall_first=True
+        )
+        assert len(batched_scan) == len(single_scan)
+        for idx, (sr, br) in enumerate(zip(single_scan, batched_scan)):
+            assert br.routed_to_detector == sr.routed_to_detector, f"scan_batch routed mismatch at {idx}"
+            assert br.bypassed_non_latin == sr.bypassed_non_latin, f"scan_batch non_latin mismatch at {idx}"
+            assert len(br.route_scores) == len(sr.route_scores)
+            for a, b in zip(br.route_scores, sr.route_scores):
+                assert abs(a - b) < 1e-2, f"scan_batch route_score diff at {idx}: {a} vs {b}"
+            s_key = [(x.start_byte, x.end_byte, x.label, x.text) for x in sr.spans]
+            b_key = [(x.start_byte, x.end_byte, x.label, x.text) for x in br.spans]
+            assert b_key == s_key, f"scan_batch spans mismatch at {idx}: batch={b_key} vs single={s_key}"
+        print("ABI v23 detect_batch / scan_batch exact 1:1 parity tests PASSED!")
 
     bridge.unload()
     bridge.close()

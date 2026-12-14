@@ -331,8 +331,13 @@ extern "C" {
  *       library that lacks these optimizations. sizeof config = 80.
  *   v7: real Silero VAD (same symbol surface as v6).
  *   v6: fused wake-word, speaker, diarizer.
+ *   v23: batched local PII detection & scanning (`eliza_inference_pii_detect_batch`,
+ *       `eliza_inference_pii_scan_batch` + free helpers) packing multiple short
+ *       inputs and sliding windows into multi-sequence encoder batches with
+ *       block-diagonal `seq_id` attention masking, zero-copy logits, cached BIO
+ *       labels, and logit-margin fast-path decoding. Additive over v22.
  */
-#define ELIZA_INFERENCE_ABI_VERSION 22
+#define ELIZA_INFERENCE_ABI_VERSION 23
 
 /* Returns a static, NUL-terminated string of the form "21" matching
  * ELIZA_INFERENCE_ABI_VERSION at the time the library was built. The
@@ -1822,6 +1827,44 @@ int eliza_inference_pii_scan(
     char ** out_error);
 
 void eliza_inference_pii_free_scan_result(eliza_pii_scan_result_t * result);
+
+/* Batched windowed token-classification PII detection across `n_texts` inputs
+ * (ABI v23). Packs short inputs and multi-window slices into multi-sequence
+ * encoder batches (`seq_id` block-diagonal attention masking -> zero cross-text
+ * leakage, exact parity with single-text `eliza_inference_pii_detect`).
+ * Writes owned arrays of length `n_texts` into `*out_spans_per_text` and
+ * `*out_n_spans_per_text`. Free with `eliza_inference_pii_free_batch_spans`. */
+int eliza_inference_pii_detect_batch(
+    EliInferenceContext * ctx,
+    const char * const * texts,
+    const size_t * text_lens,
+    size_t n_texts,
+    const eliza_pii_detect_config_t * config,
+    eliza_pii_span_t *** out_spans_per_text,
+    size_t ** out_n_spans_per_text,
+    char ** out_error);
+
+void eliza_inference_pii_free_batch_spans(
+    eliza_pii_span_t ** spans_per_text,
+    size_t * n_spans_per_text,
+    size_t n_texts);
+
+/* Batched combined PII scan (optional router + non-Latin script bypass + packed
+ * multi-sequence NER detector) across `n_texts` inputs, preserving strict 1:1
+ * order with `texts` (ABI v23). Writes an owned array of `n_texts` results into
+ * `*out_results`. Free with `eliza_inference_pii_free_scan_results`. */
+int eliza_inference_pii_scan_batch(
+    EliInferenceContext * ctx,
+    const char * const * texts,
+    const size_t * text_lens,
+    size_t n_texts,
+    const eliza_pii_scan_config_t * config,
+    eliza_pii_scan_result_t ** out_results,
+    char ** out_error);
+
+void eliza_inference_pii_free_scan_results(
+    eliza_pii_scan_result_t * results,
+    size_t n_results);
 
 /* ---- Memory ownership helpers -------------------------------------- */
 
